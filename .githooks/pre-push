@@ -1,17 +1,28 @@
 #!/usr/bin/env bash
-# Runs the full audit on exactly what is committed.
-# Enable with: git config core.hooksPath .githooks
 set -euo pipefail
-cd "$(git rev-parse --show-toplevel)"
 
-if ! git diff --quiet HEAD --; then
-    echo "pre-push: commit or stash these changes first, the audit would test them:" >&2
-    git diff --name-only HEAD -- >&2
-    exit 1
+ZIG="${ZIG:-zig}"
+ZERO_OID="0000000000000000000000000000000000000000"
+
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  echo "pre-push: working tree has uncommitted changes to tracked files; commit or stash before pushing" >&2
+  exit 1
 fi
 
-# Git points hooks at this repo through the environment. The tests create repos
-# of their own and must not reach this one.
-unset $(git rev-parse --local-env-vars)
+head_oid="$(git rev-parse HEAD)"
+needs_audit=0
 
-exec zig build audit -j2 --summary all </dev/null
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  if [ "$local_sha" = "$ZERO_OID" ]; then
+    continue
+  fi
+  if [ "$local_sha" != "$head_oid" ]; then
+    echo "pre-push: refusing to push $local_sha while HEAD is $head_oid; checkout the revision being pushed so the audit matches it" >&2
+    exit 1
+  fi
+  needs_audit=1
+done
+
+if [ "$needs_audit" -eq 1 ]; then
+  "$ZIG" build audit -j2 --summary all
+fi

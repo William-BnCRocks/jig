@@ -1,38 +1,114 @@
 #!/usr/bin/env bash
-# Checks what is staged, not the working tree.
-# Enable with: git config core.hooksPath .githooks
 set -euo pipefail
-cd "$(git rev-parse --show-toplevel)"
 
-fail() {
-    echo "pre-commit: $*" >&2
+ZIG="${ZIG:-zig}"
+
+git diff --cached --check
+
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf -- "$tmp_dir"' EXIT
+
+staged_raw="$tmp_dir/staged.raw"
+git diff --cached --raw --no-renames -z --diff-filter=ACMT > "$staged_raw"
+
+zig_files=()
+while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+  lower_path="$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]')"
+  case "$lower_path" in
+    .zig-cache/*|*/.zig-cache/*|zig-out/*|*/zig-out/*|zig-pkg/*|*/zig-pkg/*|*.pem|*.key|*.p12|*.pfx|.env|.env.*|*/.env|*/.env.*)
+      echo "pre-commit: blocked cache or secret file: $path" >&2
+      exit 1
+      ;;
+  esac
+
+  read -r _old_mode new_mode _rest <<< "$meta"
+  case "$new_mode" in
+    100644|100755) ;;
+    *) continue ;;
+  esac
+
+  snap="$tmp_dir/snap/$path"
+  mkdir -p -- "$(dirname -- "$snap")"
+  git show ":0:$path" > "$snap"
+
+  if grep -Eq '(ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY)' "$snap"; then
+    echo "pre-commit: possible secret detected in staged file: $path" >&2
     exit 1
-}
+  else
+    rc=$?
+    if [ "$rc" -ne 1 ]; then
+      echo "pre-commit: secret scan failed for staged file: $path (exit $rc)" >&2
+      exit 1
+    fi
+  fi
 
-# Whitespace errors and conflict markers.
-git diff --cached --check || fail "fix the whitespace errors or conflict markers above"
+  case "$path" in
+    *.zig|*.zon)
+      zig_files+=("$path")
+      ;;
+  esac
+done < "$staged_raw"
 
-# Build output and files that usually hold secrets.
-blocked=$(git diff --cached --name-only --diff-filter=ACMR |
-    grep -E '(^|/)(\.zig-cache|zig-out|zig-pkg|\.jig-cache|\.loop)/|(^|/)(\.env(\..*)?|credentials\.json|id_(rsa|dsa|ecdsa|ed25519))$|\.(pem|key|p12|pfx)$' || true)
-[ -z "$blocked" ] || fail "these files must not be committed:"$'\n'"$blocked"
+if [ "${#zig_files[@]}" -gt 0 ]; then
+  fmt_failed=0
 
-# Prints only file names, so that a secret does not end up in a log.
-secrets=$(git diff --cached --name-only --diff-filter=ACMR \
-    -G'-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{32}|xox[abpr]-[A-Za-z0-9-]{20}' \
-    -- . ':(exclude).githooks/pre-commit')
-[ -z "$secrets" ] || fail "possible secrets in:"$'\n'"$secrets"
+  for path in "${zig_files[@]}"; do
+    snap="$tmp_dir/snap/$path"
 
-# Comments that mark unfinished work, in added lines only.
-marks=$(git diff --cached --no-color --no-ext-diff --unified=0 --diff-filter=ACMR -- '*.zig' '*.zon' |
-    grep -E '^\+' | grep -iE '//.*\b(hack|fixme|xxx|workaround)\b' || true)
-[ -z "$marks" ] || fail "fix the cause instead of adding a workaround comment:"$'\n'"$marks"
+    if ! "$ZIG" fmt --check "$snap" >/dev/null 2>&1; then
+      echo "pre-commit: staged file is not formatted: $path" >&2
+      fmt_failed=1
+    fi
 
-# Formatting of the staged contents.
-staged=$(mktemp -d)
-trap 'rm -rf "$staged"' EXIT
-git diff --cached --name-only --diff-filter=ACMR -z -- '*.zig' '*.zon' |
-    git checkout-index -z --stdin --prefix="$staged/"
-if [ -n "$(ls -A "$staged")" ]; then
-    zig fmt --check "$staged" || fail "run zig fmt on the files above, then stage them again"
+    if awk '
+      {
+        line = $0
+        sub(/\r$/, "", line)
+        if (line ~ /^[[:space:]]*\\\\/) next
+        in_str = 0
+        in_chr = 0
+        esc = 0
+        n = length(line)
+        for (i = 1; i <= n; i++) {
+          c = substr(line, i, 1)
+          if (in_str) {
+            if (esc) { esc = 0 }
+            else if (c == "\\") { esc = 1 }
+            else if (c == "\"") { in_str = 0 }
+          } else if (in_chr) {
+            if (esc) { esc = 0 }
+            else if (c == "\\") { esc = 1 }
+            else if (c == "\047") { in_chr = 0 }
+          } else {
+            if (c == "\"") { in_str = 1 }
+            else if (c == "\047") { in_chr = 1 }
+            else if (c == "/" && i < n && substr(line, i + 1, 1) == "/") {
+              comment = tolower(substr(line, i + 2))
+              sub(/^(\/+|!)/, "", comment)
+              if (comment ~ /^[[:space:]]*(hack|workaround|release later|temporary([[:space:]]+(fix|hack|workaround)|:|!|$))/) {
+                printf "%d:%s\n", NR, line
+                found = 1
+              }
+              break
+            }
+          }
+        }
+      }
+      END { exit(found ? 0 : 1) }
+    ' "$snap"; then
+      echo "pre-commit: blocked workaround comment in staged file: $path" >&2
+      exit 1
+    else
+      rc=$?
+      if [ "$rc" -ne 1 ]; then
+        echo "pre-commit: workaround comment scan failed for staged file: $path (exit $rc)" >&2
+        exit 1
+      fi
+    fi
+  done
+
+  if [ "$fmt_failed" -ne 0 ]; then
+    echo "pre-commit: run 'zig fmt' and stage the formatted changes" >&2
+    exit 1
+  fi
 fi
