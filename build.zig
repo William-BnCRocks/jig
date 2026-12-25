@@ -57,6 +57,7 @@ pub fn build(b: *std.Build) void {
     run_static_check.addArgs(&.{
         "--exempt", "src/static_check_cli.zig",
         "--exempt", "src/placement/cli.zig",
+        "--exempt", "src/placement/repo.zig",
         "--exempt", "src/affected_tests_cli.zig",
         "--exempt", "src/sandbox/cli.zig",
         "--exempt", "src/sandbox/runner.zig",
@@ -67,6 +68,19 @@ pub fn build(b: *std.Build) void {
         "--exempt", "src/zloop/cli.zig",
         "--exempt", "src/zloop/client.zig",
         "--exempt", "src/zloop/daemon.zig",
+        "--exempt", "src/wrap/cli.zig",
+        "--exempt", "src/wrap/e2e_test.zig",
+        "--exempt", "src/wrap/locate.zig",
+        "--exempt", "src/wrap/placement_check.zig",
+        "--exempt", "src/wrap/run.zig",
+        "--exempt", "src/wrap/signals.zig",
+    });
+    // `jig wrap` takes the place of `zig`, so it has no options of its own.
+    run_static_check.addArgs(&.{
+        "--allow-env", "JIG_REAL_ZIG",
+        "--allow-env", "JIG_WRAP_CHAIN",
+        "--allow-env", "JIG_WRAP_CONFIG",
+        "--allow-env", "JIG_WRAP_QUIET",
     });
     run_static_check.addPassthruArgs();
 
@@ -95,6 +109,18 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(placement);
 
+    // Runs around every compiler command, so it is always optimized.
+    const jig = b.addExecutable(.{
+        .name = "jig",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wrap/cli.zig"),
+            .target = target,
+            .optimize = .safe,
+            .imports = &.{.{ .name = "jig", .module = mod }},
+        }),
+    });
+    b.installArtifact(jig);
+
     const mod_tests = b.addTest(.{
         .root_module = mod,
     });
@@ -107,6 +133,37 @@ pub fn build(b: *std.Build) void {
 
     const placement_cli_tests = b.addTest(.{ .root_module = placement.root_module });
     const run_placement_cli_tests = b.addRunArtifact(placement_cli_tests);
+
+    const jig_cli_tests = b.addTest(.{ .root_module = jig.root_module });
+    const run_jig_cli_tests = b.addRunArtifact(jig_cli_tests);
+
+    // These run the built `jig` around the compiler of this build.
+    const wrap_paths = b.addOptions();
+    wrap_paths.addOptionPath("jig", jig.getEmittedBin());
+    wrap_paths.addOption([]const u8, "zig", b.graph.zig_exe);
+    const wrap_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wrap/e2e_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    wrap_tests.root_module.addOptions("paths", wrap_paths);
+    wrap_tests.root_module.addAnonymousImport("placement_fixture", .{ .root_source_file = b.path("src/placement/fixture.zon") });
+    const run_wrap_tests = b.addRunArtifact(wrap_tests);
+    run_wrap_tests.setCwd(b.path("."));
+
+    const wrap_test_step = b.step("test-wrap", "Run only the tests of `jig wrap` around the real compiler");
+    wrap_test_step.dependOn(&run_jig_cli_tests.step);
+    wrap_test_step.dependOn(&run_wrap_tests.step);
+
+    const prove_hints = b.addRunArtifact(jig);
+    prove_hints.addArgs(&.{ "wrap", "--prove" });
+    prove_hints.setEnvironmentVariable("JIG_REAL_ZIG", b.graph.zig_exe);
+    prove_hints.setCwd(b.path("."));
+    prove_hints.has_side_effects = true;
+    const prove_hints_step = b.step("prove-hints", "Prove every built-in hint of `jig wrap` with the compiler");
+    prove_hints_step.dependOn(&prove_hints.step);
 
     // Runs on the build host, and hashes every source file, so it is always
     // optimized.
@@ -135,6 +192,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_static_check_cli_tests.step);
     test_step.dependOn(&run_placement_cli_tests.step);
     test_step.dependOn(&run_cli_tests.step);
+    test_step.dependOn(wrap_test_step);
 
     // The example is a package of its own, as a project with a contract would be.
     const prove_placement = std.Build.Step.Run.create(b, "prove the example contract");

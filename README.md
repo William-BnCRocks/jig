@@ -11,6 +11,7 @@ on Zig projects. Needs Zig 0.17.1 or newer and nothing else.
 | `static-check` | reports direct I/O, unbounded allocation, unused imports and more |
 | `placement` | keeps code where the project wants it, from one contract file |
 | `zbox` | builds without network or stray writes, and audits dependencies |
+| `jig wrap` | runs `zig`, and says next to its errors what to write instead |
 
 A tool never reports a pass that it cannot vouch for. When in doubt it runs the
 tests, or exits with an error.
@@ -105,10 +106,19 @@ b.step("check", "Compile check for zloop").dependOn(&check.step);
 ```
 
 - `zloop check [--step <name>] [--target <triple>] [-D...] [--format compact|json] [--session <id>]`
-- `zloop hook-post-edit` - same check, worded for editor and agent hooks
+- `zloop hook-post-edit` - same check, worded for editor and agent hooks; anything
+  but a pass goes to stderr
+- `--hook-exit-2`, for both - exit `2` on stderr for everything but a pass
 - `zloop show <id>` - full diagnostics behind one cause of the last failure
 - `zloop log on|off`, `zloop doctor` - local command log and its analyzer
 - `zloop stop` - stop the daemon, which also exits after 15 idle minutes
+
+Many agent hook runners show the output of a hook to the agent only when it exits
+with `2`, and take `1` for a hook that is itself broken. Register such a hook as
+
+    zloop hook-post-edit --hook-exit-2
+
+`placement --hook-exit-2 check .` does the same for the placement rules.
 
 Keep the step compile-only: a step that also runs programs needs a plain
 `zig build` on every pass. State lives in `.loop/`, which ignores itself in git.
@@ -119,8 +129,8 @@ run time. A compiler without them works the same through its text diagnostics.
 
 ## static-check
 
-- `static-check [--format text|json] [--exempt PATH]... [PATH]...` - check Zig
-  sources (default `src/`); exits `1` on any finding of error severity
+- `static-check [--format text|json] [--exempt PATH]... [--allow-env NAME]... [PATH]...` -
+  check Zig sources (default `src/`); exits `1` on any finding of error severity
 
 Rules, exemptions, and limits are documented at the top of
 `src/static_check.zig`, which is also usable as the library `jig.static_check`.
@@ -170,7 +180,8 @@ field.
 - `placement brief <repo>` - write the header for a launch prompt
 
 `placement --config <file> ..` names a contract elsewhere, so that many repos can
-share one.
+share one. With `--hook-exit-2`, a failed check exits `2` instead of `1` and is
+reported on stderr, see [zloop](#zloop).
 
 A rule counts only when it is proved: every ban must catch a planted mistake,
 and code that only looks like the mistake must pass. Every command proves the
@@ -227,9 +238,72 @@ their exact package hash, as printed by `zbox audit-deps`:
         },
     }
 
+## jig wrap
+
+Everyone who writes Zig runs `zig` and reads what it prints, so that is where a
+hint is seen. `jig wrap` runs the real `zig` and leaves its exit code, stdout and
+stderr as they are. When a command fails, it adds up to five lines to the end of
+stderr:
+
+    src/main.zig:4:13: error: root source file struct 'std' has no member named 'io'
+    ...
+    jig hint: src/main.zig:4:13: std.io.getStdOut() is gone: `var w = std.Io.File.stdout().writer(io, &buffer);`, ...
+
+- `jig wrap [--config <file>] -- <zig args...>` - run one command
+- `ln -s <path of jig> <dir>/zig` - stand in for `zig`, with `<dir>` early in
+  `PATH`; the next `zig` in `PATH` that is not `jig` is the real one
+- `jig wrap [--config <file>] --prove` - compile the examples of every hint
+
+| Variable | Does |
+|---|---|
+| `JIG_REAL_ZIG` | names the real `zig` instead of searching `PATH` |
+| `JIG_WRAP_CONFIG` | same as `--config`, for the stand-in |
+| `JIG_WRAP_QUIET=1` | turns the hints off |
+
+The built-in hints map names that the standard library had before Zig 0.17.1 to
+the current ones. Each comes with code that fails with exactly that error and
+code that compiles, both proved with the real compiler. Add your own, which are
+tried first:
+
+```zig
+.{
+    .hints = .{
+        .{
+            .id = "log.scope",
+            .any = .{"has no member named 'debugLog'"},
+            .near = .{"src/log.zig"},
+            .say = "use log.scoped(.name).debug(...)",
+        },
+    },
+    .placement = "placement.zon",
+}
+```
+
+`any` lists phrases of the message, of which one must occur. All phrases in `near`
+must occur in the whole error with its excerpt and notes. `.defaults = false`
+drops the built-in hints. `src/wrap/hints.zig` documents every field.
+
+With a [placement](#placement) contract, files that the compiler names or that git
+sees as changed are also checked against it. After `zig build` and `zig test` that
+happens even when they pass. The contract is the closest `placement.zon` in or
+above the working directory, up to the top of the repo, or the one that the config
+names. A command that passes in a repo without misplaced code gets no extra line.
+
+These are left alone entirely: commands that compile nothing, `--watch`,
+`--webui`, `--fuzz`, `--listen`, `--error-format=json*`, a `zig` started by
+another watched one, and the stand-in on a terminal, which would lose its
+progress display. Hints take 500 ms at most, and a few milliseconds usually. A
+broken config costs a line, never the command.
+
+Stderr of a watched command passes through a pipe. When it goes to the same file
+as stdout, lines of the two can change places. `zloop` and `zbox` pass over the
+stand-in and need the real `zig` in `PATH`.
+
 ## Developing jig
 
 - `zig build test` - unit tests
+- `zig build test-wrap` - only the tests of `jig wrap` around the real compiler
+- `zig build prove-hints` - prove every built-in hint with the real compiler
 - `zig build check-static` - hold jig to its own static checks
 - `zig build prove-placement` - prove the example contract, and hold jig to it
 - `zig build check --watch -fincremental` - keep the compiler resident between edits

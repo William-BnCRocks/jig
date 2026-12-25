@@ -22,7 +22,7 @@
 //!   allocating dynamically in a file that names no limit (`MAX_*`, `*_MAX`,
 //!   `max_*`, `*_max`, or `*_max_*` as a constant, a field, or a member access).
 //! - `no-env-flag` (error): project-prefixed or feature-toggle environment
-//!   variable lookups, in every file.
+//!   variable lookups, in every file, except for names in `Options.allowed_env`.
 //! - `stateful-invariants` (warning): see `checkStatefulStructs` for the
 //!   heuristic.
 //! - `no-em-dash` (error): U+2014 anywhere in the source text, in every file.
@@ -136,6 +136,9 @@ pub const Options = struct {
     env_prefixes: []const []const u8 = &.{},
     /// One more forbidden prefix, usually derived with `projectEnvPrefix`.
     project_env_prefix: ?[]const u8 = null,
+    /// Exact names that are allowed all the same. For a program that has no
+    /// options of its own, because it stands in for another one.
+    allowed_env: []const []const u8 = &.{},
 };
 
 pub const Source = struct {
@@ -2327,6 +2330,7 @@ fn isAssignment(tag: Token.Tag) bool {
 }
 
 fn isForbiddenEnvName(name: []const u8, options: Options) bool {
+    if (contains(options.allowed_env, name)) return false;
     if (options.project_env_prefix) |prefix| {
         if (std.mem.startsWith(u8, name, prefix)) return true;
     }
@@ -2773,6 +2777,10 @@ test "no-env-flag reports project and feature names in every file" {
     try expectFindingsWith("cmd/a.zig", options, text, &expected);
     // No prefix is forbidden unless the project asks for it.
     try expectFindingsWith("src/a.zig", .{}, text, expected[2..5]);
+    // Only the exact name is allowed.
+    var allowing = options;
+    allowing.allowed_env = &.{ "TOOL_TRACE", "FEATURE", "DEMO_" };
+    try expectFindingsWith("src/a.zig", allowing, text, expected[1..]);
 }
 
 test "no-env-flag resolves constants only where they are visible" {

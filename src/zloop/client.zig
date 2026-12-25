@@ -41,6 +41,8 @@ pub fn findZig(arena: Allocator, io: Io, search_path: []const u8) !Zig {
         const candidate = try std.fs.path.join(arena, &.{ dir, "zig" });
         Io.Dir.cwd().access(io, candidate, .{ .execute = true }) catch continue;
         const real = Io.Dir.cwd().realPathFileAlloc(io, candidate, arena) catch continue;
+        // `jig` stands in for the compiler here, which comes later in the path.
+        if (std.mem.eql(u8, std.fs.path.stem(real), "jig")) continue;
         const stat = Io.Dir.cwd().statFile(io, real, .{}) catch continue;
         if (stat.kind != .file) continue;
         var h = std.hash.Wyhash.init(0);
@@ -172,7 +174,11 @@ test "zig is resolved through symlinks and stamped" {
     try tmp.dir.writeFile(io, .{ .sub_path = "real/zig", .data = "1", .flags = .{ .permissions = .fromMode(0o755) } });
     try tmp.dir.symLink(io, "../real/zig", "bin/zig", .{});
     const bin = try tmp.dir.realPathFileAlloc(io, "bin", arena);
-    const search_path = try std.fmt.allocPrint(arena, "/nonexistent:{s}", .{bin});
+    try tmp.dir.createDirPath(io, "wrapper");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/jig", .data = "", .flags = .{ .permissions = .fromMode(0o755) } });
+    try tmp.dir.symLink(io, "../real/jig", "wrapper/zig", .{});
+    const wrapper = try tmp.dir.realPathFileAlloc(io, "wrapper", arena);
+    const search_path = try std.fmt.allocPrint(arena, "/nonexistent:{s}:{s}", .{ wrapper, bin });
     const first = try findZig(arena, io, search_path);
     try testing.expect(std.mem.endsWith(u8, first.exe, "/real/zig"));
     try tmp.dir.writeFile(io, .{ .sub_path = "real/zig", .data = "22" });

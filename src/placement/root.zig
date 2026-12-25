@@ -10,6 +10,7 @@ pub const luau = @import("luau.zig");
 pub const members = @import("members.zig");
 pub const prove = @import("prove.zig");
 pub const render = @import("render.zig");
+pub const repo = @import("repo.zig");
 pub const scan = @import("scan.zig");
 
 test {
@@ -18,5 +19,6 @@ test {
     _ = members;
     _ = prove;
     _ = render;
+    _ = repo;
     _ = scan;
 }

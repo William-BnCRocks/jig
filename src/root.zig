@@ -1,5 +1,6 @@
 //! Fast, trustworthy feedback for Zig projects: affected and cached tests,
-//! static checks, placement rules, resident compile checks, contained builds.
+//! static checks, placement rules, resident compile checks, contained builds, and
+//! hints next to compiler errors.
 
 pub const version = "0.1.0";
 
@@ -24,6 +25,9 @@ pub const static_check = @import("static_check.zig");
 /// Where code goes: a contract from a config file, its scanner and its text.
 pub const placement = @import("placement/root.zig");
 
+/// Runs the real `zig`, and says next to its errors what to write instead.
+pub const wrap = @import("wrap/root.zig");
+
 /// Builds without network or stray writes, and dependency audits.
 pub const sandbox = @import("sandbox/root.zig");
 
@@ -37,4 +41,5 @@ test {
     _ = static_check;
     _ = placement;
     _ = sandbox;
+    _ = wrap;
 }

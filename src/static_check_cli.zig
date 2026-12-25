@@ -9,7 +9,7 @@ const static_check = @import("jig").static_check;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-/// Most positional paths, and most `--exempt` values, in one invocation.
+/// Most positional paths, and most values of each option, in one invocation.
 const MAX_PATHS: usize = 256;
 /// Most source files, and most directories, visited below one path.
 const MAX_ENTRIES: usize = 16 * 1024;
@@ -22,12 +22,13 @@ const MAX_WORKERS: usize = 16;
 const OUTPUT_BUFFER_BYTES: usize = 16 * 1024;
 
 const usage =
-    \\usage: static-check [--format text|json] [--exempt PATH]... [PATH]...
+    \\usage: static-check [--format text|json] [--exempt PATH]... [--allow-env NAME]... [PATH]...
     \\
     \\Checks .zig files under each PATH (default: src/).
     \\
     \\  --format text|json  output format (default: text)
     \\  --exempt PATH       treat a file or directory as entry-point code
+    \\  --allow-env NAME    allow an environment variable that no-env-flag reports
     \\  --help              show this message
     \\
 ;
@@ -41,6 +42,8 @@ const Arguments = struct {
     path_count: usize = 0,
     exempt_storage: [MAX_PATHS][]const u8 = undefined,
     exempt_count: usize = 0,
+    env_storage: [MAX_PATHS][]const u8 = undefined,
+    env_count: usize = 0,
 
     const Error = error{ UnknownOption, MissingValue, UnknownFormat, TooManyPaths };
 
@@ -60,6 +63,8 @@ const Arguments = struct {
                 self.format = std.meta.stringToEnum(Format, value) orelse return error.UnknownFormat;
             } else if (try optionValue(args, &i, "--exempt")) |value| {
                 try push(&self.exempt_storage, &self.exempt_count, value);
+            } else if (try optionValue(args, &i, "--allow-env")) |value| {
+                try push(&self.env_storage, &self.env_count, value);
             } else return error.UnknownOption;
         }
     }
@@ -67,6 +72,7 @@ const Arguments = struct {
     fn assertInvariants(self: *const Arguments) void {
         std.debug.assert(self.path_count <= self.path_storage.len);
         std.debug.assert(self.exempt_count <= self.exempt_storage.len);
+        std.debug.assert(self.env_count <= self.env_storage.len);
     }
 
     fn paths(self: *const Arguments) []const []const u8 {
@@ -75,6 +81,10 @@ const Arguments = struct {
 
     fn exemptPaths(self: *const Arguments) []const []const u8 {
         return self.exempt_storage[0..self.exempt_count];
+    }
+
+    fn allowedEnv(self: *const Arguments) []const []const u8 {
+        return self.env_storage[0..self.env_count];
     }
 
     fn push(storage: [][]const u8, count: *usize, value: []const u8) Error!void {
@@ -119,7 +129,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer report.deinit(init.gpa);
     const started = Io.Clock.awake.now(io);
     for (arguments.paths()) |path| {
-        checkRoot(init.gpa, io, path, arguments.exemptPaths(), &report) catch |err| {
+        checkRoot(init.gpa, io, path, arguments, &report) catch |err| {
             std.debug.print("static-check: {s}: {s}\n", .{ path, @errorName(err) });
             return 2;
         };
@@ -140,7 +150,7 @@ fn checkRoot(
     gpa: Allocator,
     io: Io,
     raw_root: []const u8,
-    exempt_paths: []const []const u8,
+    arguments: *const Arguments,
     report: *static_check.Report,
 ) !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -152,7 +162,7 @@ fn checkRoot(
     const absolute = try cwd.realPathFileAlloc(io, root, arena);
     const project = try findProjectRoot(io, arena, absolute);
 
-    var options: static_check.Options = .{ .exempt_paths = exempt_paths };
+    var options: static_check.Options = .{ .exempt_paths = arguments.exemptPaths(), .allowed_env = arguments.allowedEnv() };
     var prefix_buffer: [static_check.MAX_SUBJECT_BYTES]u8 = undefined;
     if (project) |dir| {
         const manifest_path = try std.fs.path.join(arena, &.{ dir, "build.zig.zon" });

@@ -27,10 +27,15 @@ const usage =
     \\  -D<name>[=<value>]        passed on to zig build
     \\  --format compact|json     output format (default: compact)
     \\  --session <id>            groups records in the command log
+    \\  --hook-exit-2             exit 2 and report on stderr unless it is a pass,
+    \\                            for hook runners that show nothing else
     \\
-    \\exit codes: 0 pass, 1 fail, 125 unsettled (never a pass), 2 usage error
+    \\exit codes: 0 pass, 1 fail, 125 unsettled (never a pass), 2 usage error;
+    \\with --hook-exit-2, 2 for everything but a pass
     \\
 ;
+
+const HOOK_EXIT: u8 = 2;
 
 pub const Command = union(enum) {
     help,
@@ -47,6 +52,7 @@ pub const Command = union(enum) {
         target: []const u8 = "",
         format: protocol.Format = .compact,
         session: []const u8 = protocol.DEFAULT_SESSION,
+        hook_exit_2: bool = false,
         options_buffer: [protocol.MAX_OPTIONS][]const u8 = undefined,
         options_len: usize = 0,
 
@@ -122,6 +128,10 @@ fn parseCheck(command: protocol.Command, args: []const []const u8) ParseError!Co
             }
             continue;
         }
+        if (std.mem.eql(u8, arg, "--hook-exit-2")) {
+            check.hook_exit_2 = true;
+            continue;
+        }
         const slot: enum { step, target, format, session } = if (std.mem.eql(u8, arg, "--step"))
             .step
         else if (std.mem.eql(u8, arg, "--target"))
@@ -153,13 +163,21 @@ fn parseCheck(command: protocol.Command, args: []const []const u8) ParseError!Co
 }
 
 pub fn main(init: std.process.Init) u8 {
-    return run(init) catch |err| {
+    var hook_exit_2 = false;
+    return run(init, &hook_exit_2) catch |err| {
         printError(init.io, "zloop: unsettled: {t}\n", .{err});
-        return protocol.Verdict.unsettled.exitCode();
+        return exitCode(.unsettled, hook_exit_2);
     };
 }
 
-fn run(init: std.process.Init) !u8 {
+/// Some hook runners pass on what a hook printed only when it exits with 2, and
+/// take every other failure for a broken hook.
+fn exitCode(verdict: protocol.Verdict, hook_exit_2: bool) u8 {
+    return if (hook_exit_2 and verdict != .pass) HOOK_EXIT else verdict.exitCode();
+}
+
+/// Sets `hook_exit_2` as soon as it is known, so that it also counts for errors.
+fn run(init: std.process.Init, hook_exit_2: *bool) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
@@ -169,6 +187,7 @@ fn run(init: std.process.Init) !u8 {
         printError(io, "zloop: {t}\n\n{s}", .{ err, usage });
         return protocol.EXIT_USAGE;
     };
+    if (command == .check) hook_exit_2.* = command.check.hook_exit_2;
     if (command == .help) {
         try print(io, usage);
         return 0;
@@ -264,13 +283,13 @@ fn runCheck(init: std.process.Init, worktree: []const u8, check: *const Command.
     };
     const result = try client.check(init.gpa, arena, io, worktree, request);
     const verdict = result.reply.record.verdict;
-    if (check.command == .hook) {
+    if (check.command == .hook or check.hook_exit_2) {
         try printHook(arena, io, check.format, verdict, result.reply.text);
     } else {
         try print(io, result.reply.text);
     }
     if (result.needs_log) appendLog(io, request, result.reply.record) catch {};
-    return verdict.exitCode();
+    return exitCode(verdict, check.hook_exit_2);
 }
 
 /// Hook runners show stderr when a hook does not succeed.
@@ -340,6 +359,19 @@ test "bad command lines are rejected" {
         .{ error.UnexpectedArgument, &.{ "stop", "now" } },
     };
     for (cases) |case| try testing.expectError(case[0], parseArgs(case[1]));
+}
+
+test "a hook can ask for exit code 2 instead of every other failure" {
+    try testing.expect(!(try parseArgs(&.{"hook-post-edit"})).check.hook_exit_2);
+    for ([_][]const u8{ "hook-post-edit", "check" }) |name| {
+        const command = try parseArgs(&.{ name, "--hook-exit-2", "--step", "lint" });
+        try testing.expect(command.check.hook_exit_2);
+        try testing.expectEqualStrings("lint", command.check.step);
+    }
+    for ([_]protocol.Verdict{ .pass, .fail, .unsettled }, [_]u8{ 0, 1, 125 }, [_]u8{ 0, 2, 2 }) |verdict, plain, hook| {
+        try testing.expectEqual(plain, exitCode(verdict, false));
+        try testing.expectEqual(hook, exitCode(verdict, true));
+    }
 }
 
 test "hook output never hides an unsettled verdict" {

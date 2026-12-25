@@ -396,7 +396,8 @@ fn isSummaryMessage(message: []const u8) bool {
     return std.mem.eql(u8, message[digits_end..], " compilation errors");
 }
 
-fn parseLocation(text: []const u8) ?Location {
+/// Parses `path:line:column`.
+pub fn parseLocation(text: []const u8) ?Location {
     const column_at = std.mem.findScalarLast(u8, text, ':') orelse return null;
     const line_at = std.mem.findScalarLast(u8, text[0..column_at], ':') orelse return null;
     if (line_at == 0) return null;

@@ -275,6 +275,9 @@ fn findExecutable(arena: Allocator, io: Io, path_env: []const u8, name: []const 
         const stat = Io.Dir.cwd().statFile(io, candidate, .{}) catch continue;
         if (stat.kind != .file) continue;
         Io.Dir.accessAbsolute(io, candidate, .{ .execute = true }) catch continue;
+        // `jig` stands in for the compiler here, which comes later in the path.
+        const real = Io.Dir.realPathFileAbsoluteAlloc(io, candidate, arena) catch continue;
+        if (std.mem.eql(u8, name, "zig") and std.mem.eql(u8, path.stem(real), "jig")) continue;
         return candidate;
     }
     return null;
