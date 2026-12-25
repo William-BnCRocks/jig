@@ -23,10 +23,28 @@ tests, or exits with an error.
 builds all tools into `zig-out/bin/`. To use jig from a build script instead, add
 it to `build.zig.zon`:
 
-    zig fetch --save <url or path of jig>
+    zig fetch --save https://github.com/William-BnCRocks/jig/archive/refs/tags/v0.1.0.tar.gz
 
 Besides the steps below, `jig.fast_check.addCheckStep` adds a `zig build check`
 that only type-checks, for use with `--watch -fincremental`.
+[`examples/consumer_smoke`](examples/consumer_smoke/build.zig) is a small project
+that uses both.
+
+## Platform support
+
+All tools need Zig `0.17.1` or newer.
+
+| Tool | Linux | macOS | Windows |
+|---|---|---|---|
+| `affected-tests`, `static-check`, `placement`, `jig wrap` | yes | yes | yes |
+| `ztest` | yes | yes | no |
+| `zloop` | yes | without resident checks | no |
+| `zbox build` | needs `bwrap` | no, exits `125` | no |
+| `zbox audit-deps`, `zbox check-policy` | yes | yes | no |
+
+`zloop` uses POSIX sockets, and `ztest` uses POSIX process control. On Windows,
+`zig build` leaves out `ztest`, `zloop` and `zbox`. The full test suite runs on
+Linux only.
 
 ## affected-tests
 
@@ -301,13 +319,24 @@ stand-in and need the real `zig` in `PATH`.
 
 ## Developing jig
 
+- `zig build audit` - run the tests, the static checks, the proofs and the
+  example project; macOS and Windows run `test-portable` in place of `test`
 - `zig build test` - unit tests
+- `zig build test-portable` - only the unit tests that do not need Linux
+- `zig build test-consumer` - build the example project that depends on jig
 - `zig build test-wrap` - only the tests of `jig wrap` around the real compiler
 - `zig build prove-hints` - prove every built-in hint with the real compiler
 - `zig build check-static` - hold jig to its own static checks
 - `zig build prove-placement` - prove the example contract, and hold jig to it
 - `zig build check --watch -fincremental` - keep the compiler resident between edits
 - `zloop check --step check-zloop` - the same through `zloop`
+
+`git config core.hooksPath .githooks` turns on the hooks, which check each commit
+and run the audit before each push.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 ## License
 

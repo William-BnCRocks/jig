@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Checks what is staged, not the working tree.
+# Enable with: git config core.hooksPath .githooks
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+fail() {
+    echo "pre-commit: $*" >&2
+    exit 1
+}
+
+# Whitespace errors and conflict markers.
+git diff --cached --check || fail "fix the whitespace errors or conflict markers above"
+
+# Build output and files that usually hold secrets.
+blocked=$(git diff --cached --name-only --diff-filter=ACMR |
+    grep -E '(^|/)(\.zig-cache|zig-out|zig-pkg|\.jig-cache|\.loop)/|(^|/)(\.env(\..*)?|credentials\.json|id_(rsa|dsa|ecdsa|ed25519))$|\.(pem|key|p12|pfx)$' || true)
+[ -z "$blocked" ] || fail "these files must not be committed:"$'\n'"$blocked"
+
+# Prints only file names, so that a secret does not end up in a log.
+secrets=$(git diff --cached --name-only --diff-filter=ACMR \
+    -G'-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{32}|xox[abpr]-[A-Za-z0-9-]{20}' \
+    -- . ':(exclude).githooks/pre-commit')
+[ -z "$secrets" ] || fail "possible secrets in:"$'\n'"$secrets"
+
+# Comments that mark unfinished work, in added lines only.
+marks=$(git diff --cached --no-color --no-ext-diff --unified=0 --diff-filter=ACMR -- '*.zig' '*.zon' |
+    grep -E '^\+' | grep -iE '//.*\b(hack|fixme|xxx|workaround)\b' || true)
+[ -z "$marks" ] || fail "fix the cause instead of adding a workaround comment:"$'\n'"$marks"
+
+# Formatting of the staged contents.
+staged=$(mktemp -d)
+trap 'rm -rf "$staged"' EXIT
+git diff --cached --name-only --diff-filter=ACMR -z -- '*.zig' '*.zon' |
+    git checkout-index -z --stdin --prefix="$staged/"
+if [ -n "$(ls -A "$staged")" ]; then
+    zig fmt --check "$staged" || fail "run zig fmt on the files above, then stage them again"
+fi

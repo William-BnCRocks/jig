@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Runs the full audit on exactly what is committed.
+# Enable with: git config core.hooksPath .githooks
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+if ! git diff --quiet HEAD --; then
+    echo "pre-push: commit or stash these changes first, the audit would test them:" >&2
+    git diff --name-only HEAD -- >&2
+    exit 1
+fi
+
+# Git points hooks at this repo through the environment. The tests create repos
+# of their own and must not reach this one.
+unset $(git rev-parse --local-env-vars)
+
+exec zig build audit -j2 --summary all </dev/null
