@@ -547,17 +547,40 @@ const Tool = struct {
     fn execute(tool: *const Tool, argv: []const []const u8) !bool {
         try tool.err.flush();
         // Standard output carries the report, so test output goes to stderr.
+        // On Windows, `.file` opens the file again by its handle, which fails
+        // when stderr is a pipe, as it is under `zig build`.
+        const relays = builtin.os.tag == .windows;
         var child = std.process.spawn(tool.io, .{
             .argv = argv,
             .cwd = .{ .dir = tool.root },
             .stdin = .ignore,
-            .stdout = .{ .file = .stderr() },
+            .stdout = if (relays) .pipe else .{ .file = .stderr() },
         }) catch |err| {
             try tool.err.print("error: cannot start {s}: {t}\n", .{ argv[0], err });
             return error.Reported;
         };
+        defer child.kill(tool.io);
+        if (relays) try relay(tool.io, child.stdout.?, .stderr());
         const term = try child.wait(tool.io);
         return term.success();
+    }
+
+    /// Copies until the end of `from`. Keeps reading when `to` fails, because
+    /// lost output must not change the result of a test.
+    fn relay(io: Io, from: Io.File, to: Io.File) !void {
+        var buffer: [4096]u8 = undefined;
+        var can_write = true;
+        while (true) {
+            const len = from.readStreaming(io, &.{&buffer}) catch |err| switch (err) {
+                error.EndOfStream => return,
+                else => |e| return e,
+            };
+            if (!can_write) continue;
+            to.writeStreamingAll(io, buffer[0..len]) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => can_write = false,
+            };
+        }
     }
 };
 

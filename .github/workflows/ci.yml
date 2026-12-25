@@ -1,0 +1,56 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      # The zbox tests use a stub in place of bwrap, so bubblewrap is not installed.
+      - name: Check formatting
+        run: zig fmt --check build.zig build.zig.zon src tools examples
+      - name: Test
+        run: zig build test -j2 --summary all
+      - name: Audit
+        run: zig build audit -j2 --summary all
+
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - name: Check formatting
+        run: zig fmt --check build.zig build.zig.zon src tools examples
+      # On Windows this leaves out ztest, zloop and zbox, which need POSIX.
+      - name: Build
+        run: zig build -j2 --summary all
+      # Skipped here: `test` runs the library tests, and those of zbox call Linux
+      # directly. `test-wrap` and the proofs run in the linux job.
+      - name: Test the portable tools
+        run: zig build test-portable -j2 --summary all

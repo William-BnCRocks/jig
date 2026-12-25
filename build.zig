@@ -22,6 +22,10 @@ pub const fast_check = @import("src/fast_check.zig");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const os = target.result.os.tag;
+    // `ztest`, `zloop`, `zbox` and the full library tests need POSIX and do not
+    // compile for Windows. The other tools do.
+    const has_posix = os != .windows;
 
     const mod = b.addModule("jig", .{
         .root_source_file = b.path("src/root.zig"),
@@ -37,7 +41,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    b.installArtifact(ztest);
+    if (has_posix) b.installArtifact(ztest);
 
     const static_check = b.addExecutable(.{
         .name = "static-check",
@@ -95,7 +99,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    b.installArtifact(zbox);
+    if (has_posix) b.installArtifact(zbox);
 
     // Reads every source file of a repo, so it is always optimized.
     const placement = b.addExecutable(.{
@@ -219,7 +223,7 @@ pub fn build(b: *std.Build) void {
     }
 
     // Compile the library in a plain `zig build` too, without running tests.
-    b.getInstallStep().dependOn(&mod_tests.step);
+    if (has_posix) b.getInstallStep().dependOn(&mod_tests.step);
 
     _ = fast_check.addCheckStep(b, .{
         .roots = &.{.{ .name = "jig-check", .root_module = mod }},
@@ -233,7 +237,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    b.installArtifact(zloop);
+    if (has_posix) b.installArtifact(zloop);
 
     // `zloop` writes `.loop/runner.zig` before it requests this step; kept
     // separate from `check` so standalone `zig build check` needs no runner file.
@@ -260,4 +264,31 @@ pub fn build(b: *std.Build) void {
     check_targets.expectStdOutMatch(" root ");
     check_targets.expectStdOutMatch(" affected-tests-cli ");
     test_step.dependOn(&check_targets.step);
+
+    const portable_test_step = b.step("test-portable", "Run the unit tests that do not need Linux");
+    portable_test_step.dependOn(&run_static_check_cli_tests.step);
+    portable_test_step.dependOn(&run_placement_cli_tests.step);
+    portable_test_step.dependOn(&run_cli_tests.step);
+    portable_test_step.dependOn(&run_jig_cli_tests.step);
+
+    // A package of its own, which uses jig the way a dependent project does.
+    const consumer_smoke = std.Build.Step.Run.create(b, "build the example consumer");
+    consumer_smoke.addFileArg(.zig_exe);
+    consumer_smoke.addArgs(&.{ "build", "check", "test-affected", "--", "--all" });
+    consumer_smoke.setCwd(b.path("examples/consumer_smoke"));
+    consumer_smoke.has_side_effects = true;
+    const consumer_smoke_step = b.step("test-consumer", "Build the example project that depends on jig");
+    consumer_smoke_step.dependOn(&consumer_smoke.step);
+
+    const audit_step = b.step("audit", "Run every check of jig that this platform supports");
+    audit_step.dependOn(check_static_step);
+    audit_step.dependOn(prove_hints_step);
+    audit_step.dependOn(prove_placement_step);
+    audit_step.dependOn(consumer_smoke_step);
+    if (os == .linux) {
+        audit_step.dependOn(test_step);
+        audit_step.dependOn(wrap_test_step);
+    } else {
+        audit_step.dependOn(portable_test_step);
+    }
 }
