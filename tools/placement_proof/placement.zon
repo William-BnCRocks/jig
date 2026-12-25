@@ -1,0 +1,260 @@
+// An example contract, and the one that jig itself has to follow. Every
+// package in it is invented. Copy it as `placement.zon` into your repo, and
+// replace the rules with your own.
+.{
+    .rules = .{
+        .{
+            .id = "http.client",
+            .need = "An HTTP client",
+            .owner = "example-http",
+            .use = .{
+                .{ .module = "example_http", .path = "client.request" },
+                .{ .module = "example_http", .path = "client.requestTls", .note = "HTTPS" },
+            },
+            .bans = .{ .{ .zig_path = "std.http.Client" }, .{ .zig_path = "std.crypto.tls.Client" } },
+            .planted = .{
+                .{
+                    .path = "src/a.zig",
+                    .text =
+                    \\const h = @import("std").http;
+                    \\var c: h.Client = undefined;
+                    ,
+                },
+                .{
+                    .path = "cmd/main.zig",
+                    .text =
+                    \\const std = @import("std");
+                    \\const Client = std.http.Client;
+                    \\test {
+                    \\    var c: Client = undefined;
+                    \\    _ = &c;
+                    \\}
+                    ,
+                },
+                .{
+                    .path = "src/tls.zig",
+                    .text =
+                    \\const crypto = @import("std").crypto;
+                    \\const Tls = crypto.tls.Client;
+                    ,
+                },
+            },
+            .lookalike = .{
+                .{
+                    .path = "src/a.zig",
+                    .text =
+                    \\const std = @import("std");
+                    \\const s: std.http.Status = .ok;
+                    \\const m: std.http.Method = .GET;
+                    ,
+                },
+                .{
+                    .path = "src/b.zig",
+                    .text =
+                    \\//! Not std.http.Client.
+                    \\const example_http = @import("example_http");
+                    \\const text = "std.http.Client";
+                    \\const send = example_http.client.request;
+                    ,
+                },
+                .{
+                    .path = "src/c.zig",
+                    .text =
+                    \\const http = @import("mine.zig").http;
+                    \\const Client = http.Client;
+                    ,
+                },
+            },
+        },
+        .{
+            .id = "http.server",
+            .need = "An HTTP server, or a part of one",
+            .owner = "example-http",
+            .use = .{
+                .{ .module = "example_http", .path = "serve" },
+                .{ .module = "example_http", .path = "ChunkedDecoder" },
+            },
+            .bans = .{ .{ .zig_path = "std.http.Server" }, .{ .zig_path = "std.http.Reader" } },
+            .never = "your own accept loop or parser",
+            .planted = .{
+                .{
+                    .path = "src/server.zig",
+                    .text =
+                    \\const std = @import("std");
+                    \\const Request = std.http.Server.Request;
+                    ,
+                },
+                .{
+                    .path = "src/body.zig",
+                    .text =
+                    \\const http = @import("std").http;
+                    \\fn f(r: *http.Reader) void {
+                    \\    _ = r;
+                    \\}
+                    ,
+                },
+            },
+            .lookalike = .{
+                .{
+                    .path = "src/server.zig",
+                    .text =
+                    \\const example_http = @import("example_http");
+                    \\const Server = example_http.Server;
+                    ,
+                },
+                .{
+                    .path = "src/body.zig",
+                    .text =
+                    \\const std = @import("std");
+                    \\fn f(r: *std.Io.Reader, s: std.http.Status) void {
+                    \\    _ = .{ r, s };
+                    \\}
+                    ,
+                },
+            },
+        },
+        .{
+            .id = "lang.embedded_js",
+            .need = "A page, a form, or a component",
+            .owner = "example-ui",
+            .use = .{.{ .module = "example_ui", .path = "html" }},
+            .bans = .{
+                .{ .embedded = .{
+                    .language = "JavaScript",
+                    .marks = .{
+                        "document.querySelector",
+                        "document.getElementById",
+                        "document.createElement",
+                        "addEventListener(",
+                        "requestAnimationFrame(",
+                        "localStorage.",
+                        "WebAssembly.instantiate",
+                    },
+                } },
+                .{ .extension = ".js" },
+                .{ .extension = ".mjs" },
+                .{ .extension = ".cjs" },
+                .{ .extension = ".jsx" },
+                .{ .extension = ".ts" },
+                .{ .extension = ".tsx" },
+            },
+            .never = "a JavaScript framework",
+            .planted = .{
+                .{
+                    .path = "src/page.zig",
+                    .text =
+                    \\const page =
+                    \\    \\<script>
+                    \\    \\document.getElementById('n').textContent = 1;
+                    \\    \\</script>
+                    \\;
+                    ,
+                },
+                .{
+                    .path = "src/line.zig",
+                    .text =
+                    \\const line = "window.addEventListener('load', go)";
+                    ,
+                },
+                .{ .path = "web/overlay.js" },
+                .{ .path = "web/shim.mjs" },
+                .{ .path = "tools/build.cjs" },
+                .{ .path = "web/App.jsx" },
+                .{ .path = "web/app.ts" },
+                .{ .path = "web/App.tsx" },
+            },
+            .lookalike = .{
+                .{
+                    .path = "src/page.zig",
+                    .text =
+                    \\// document.getElementById('n')
+                    \\const page =
+                    \\    \\<p>The document. Functions export it.</p>
+                    \\;
+                    ,
+                },
+                .{
+                    .path = "src/dom.zig",
+                    .text =
+                    \\const node = document.createElement(1);
+                    ,
+                },
+                .{ .path = "docs/notes.json", .text = "{}" },
+            },
+        },
+        .{
+            .id = "deps.vendored",
+            .need = "A shared package",
+            .lead = "A pin by hash in `build.zig.zon`, loaded with",
+            .use = .{.{ .module = "std", .path = "Build.dependency" }},
+            .bans = .{ .{ .vendored_package = "example_http" }, .{ .vendored_package = "example_ui" } },
+            .never = "a patch to such a copy",
+            .planted = .{
+                .{
+                    .path = "vendor/http/build.zig.zon",
+                    .text =
+                    \\.{
+                    \\    .version = "0.1.0",
+                    \\    .name = .example_http,
+                    \\}
+                    ,
+                },
+                .{ .path = "deps/deep/ui/build.zig.zon", .text = ".{ .name = .example_ui }" },
+            },
+            .lookalike = .{
+                .{ .path = "build.zig.zon", .text = ".{ .name = .example_ui }" },
+                .{
+                    .path = "examples/web/build.zig.zon",
+                    .text =
+                    \\.{ .name = .web, .dependencies = .{ .example_ui = .{ .path = "../.." } } }
+                    ,
+                },
+                .{ .path = "examples/ui/build.zig.zon", .text = ".{ .name = .example_ui_demo } // .name = .example_ui" },
+            },
+        },
+        .{
+            .id = "store.raw_write",
+            .need = "To change saved data",
+            .owner = "example-store",
+            .use = .{
+                .{ .module = "example_store", .path = "update" },
+                .{ .module = "StoreKit", .path = "update", .note = "from Luau scripts", .language = .luau },
+            },
+            .bans = .{
+                .{ .call = .{ .language = .zig, .name = "raw.write" } },
+                .{ .assign = .{ .language = .zig, .name = "on_conflict" } },
+                .{ .call = .{ .language = .luau, .name = "WriteRaw" } },
+            },
+            .exempt_dirs = .{"StoreKit"},
+            .visibility = .private,
+            .planted = .{
+                .{ .path = "src/save.zig", .text = "const n = try store.raw.write(key, bytes);" },
+                .{ .path = "src/open.zig", .text = "const s = Store.open(.{ .on_conflict = overwrite });" },
+                .{ .path = "scripts/save.luau", .text = "pcall(store.WriteRaw, store, key)" },
+            },
+            .lookalike = .{
+                .{
+                    .path = "src/save.zig",
+                    .text =
+                    \\// store.raw.write(key, bytes)
+                    \\const n = try file.write(bytes);
+                    \\const same = options.on_conflict == null;
+                    ,
+                },
+                .{ .path = "scripts/main.luau", .text = "-- store:WriteRaw(key)\nlocal help = \"never call store:WriteRaw(key)\"" },
+                .{ .path = "scripts/StoreKit/init.luau", .text = "store:WriteRaw(key)" },
+            },
+        },
+    },
+    .packages = .{
+        .{ .name = "example-http", .owns = "HTTP and HTTPS, as client and server" },
+        .{ .name = "example-ui", .owns = "Pages, forms and components" },
+        .{ .name = "example-store", .visibility = .private, .owns = "Saved data" },
+    },
+    .notes = .{
+        .{ .text = "**Languages:** Zig. Anything else needs a written reason." },
+        .{ .text = "**Dependencies:** pinned by hash in `build.zig.zon`. Never copied, never edited in place." },
+        .{ .text = "**Scripts:** Luau is fine in `scripts/`.", .visibility = .private },
+    },
+    .private_names = .{"example secret project"},
+}

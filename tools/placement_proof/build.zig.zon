@@ -1,0 +1,10 @@
+.{
+    .name = .placement_proof,
+    .version = "0.1.0",
+    .fingerprint = 0xf525406ed1e071e6,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .jig = .{ .path = "../.." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig", "placement.zon", "example", "AGENTS.example.md" },
+}

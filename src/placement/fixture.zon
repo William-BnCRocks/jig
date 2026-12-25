@@ -1,0 +1,107 @@
+// The config that the tests share. Every project in it is invented.
+.{
+    .rules = .{
+        .{
+            .id = "http.client",
+            .need = "An HTTP client",
+            .owner = "acme-net",
+            .use = .{
+                .{ .module = "acme_net", .path = "client.request" },
+                .{ .module = "acme_vault", .path = "signedRequest", .note = "with a stored key" },
+            },
+            .bans = .{ .{ .zig_path = "std.http.Client" }, .{ .zig_path = "std.crypto.tls.Client" } },
+            .planted = .{
+                .{ .path = "src/a.zig", .text = "const h = @import(\"std\").http;\nvar c: h.Client = undefined;" },
+                .{ .path = "src/tls.zig", .text = "const crypto = @import(\"std\").crypto;\nconst Tls = crypto.tls.Client;" },
+                .{ .path = "cmd/main.zig", .text = "const std = @import(\"std\");\nconst Client = std.http.Client;" },
+            },
+            .lookalike = .{
+                .{ .path = "src/a.zig", .text = "const std = @import(\"std\");\nconst s: std.http.Status = .ok;" },
+            },
+        },
+        .{
+            .id = "http.server",
+            .need = "An HTTP server",
+            .owner = "acme-net",
+            .use = .{.{ .module = "acme_net", .path = "serve" }},
+            .bans = .{.{ .zig_path = "std.http.Server" }},
+            .never = "your own accept loop",
+            .planted = .{.{ .path = "src/a.zig", .text = "const Server = @import(\"std\").http.Server;" }},
+            .lookalike = .{.{ .path = "src/a.zig", .text = "const Server = @import(\"acme_net\").Server;" }},
+        },
+        .{
+            .id = "lang.script",
+            .need = "A page",
+            .owner = "acme-ui",
+            .use = .{.{ .module = "acme_ui", .path = "html" }},
+            .bans = .{
+                .{ .embedded = .{ .language = "JavaScript", .marks = .{ "document.body", "globalThis." } } },
+                .{ .extension = ".js" },
+                .{ .extension = ".ts" },
+            },
+            .planted = .{
+                .{ .path = "src/page.zig", .text = "const line = \"document.body.remove()\";" },
+                .{ .path = "web/overlay.js" },
+                .{ .path = "web/app.ts" },
+            },
+            .lookalike = .{
+                .{ .path = "src/page.zig", .text = "// document.body\nconst node = document.body;" },
+                .{ .path = "docs/notes.json", .text = "{}" },
+            },
+        },
+        .{
+            .id = "deps.copied",
+            .need = "A shared package",
+            .lead = "A pin in `build.zig.zon`, loaded with",
+            .use = .{.{ .module = "std", .path = "Build.dependency" }},
+            .bans = .{ .{ .vendored_package = "acme_ui" }, .{ .vendored_package = "acme_vault" } },
+            .planted = .{
+                .{ .path = "vendor/ui/build.zig.zon", .text = ".{\n    .version = \"0.1.0\",\n    .name = .acme_ui,\n}" },
+                .{ .path = "deps/vault/build.zig.zon", .text = ".{ .name = .acme_vault }" },
+            },
+            .lookalike = .{
+                .{ .path = "build.zig.zon", .text = ".{ .name = .acme_ui }" },
+                .{ .path = "examples/ui/build.zig.zon", .text = ".{ .name = .ui_demo, .dependencies = .{ .acme_ui = .{ .path = \"../..\" } } }" },
+            },
+        },
+        .{
+            .id = "store.raw",
+            .need = "Saved data",
+            .owner = "acme-vault",
+            .use = .{
+                .{ .module = "AcmeStore", .path = "update", .language = .luau },
+                .{ .module = "acme_vault", .path = "update" },
+            },
+            .bans = .{
+                .{ .call = .{ .language = .luau, .name = "WriteRaw" } },
+                .{ .assign = .{ .language = .luau, .name = "OnWrite" } },
+                .{ .call = .{ .language = .zig, .name = "legacy.writeRaw" } },
+                .{ .assign = .{ .language = .zig, .name = "on_write" } },
+            },
+            .exempt_dirs = .{"AcmeStore"},
+            .visibility = .private,
+            .planted = .{
+                .{ .path = "game/Data.luau", .text = "pcall(store.WriteRaw, store, key)" },
+                .{ .path = "game/Hook.lua", .text = "function bus.OnWrite(info) end" },
+                .{ .path = "src/data.zig", .text = "const n = try app.legacy.writeRaw(key);" },
+                .{ .path = "src/hook.zig", .text = "fn f(bus: *Bus) void {\n    bus.on_write = null;\n}" },
+            },
+            .lookalike = .{
+                .{ .path = "game/AcmeStore/Data.luau", .text = "store:WriteRaw(key)" },
+                .{ .path = "game/Main.luau", .text = "-- store:WriteRaw(key)\nlocal help = \"use store:WriteRaw(key)\"" },
+                .{ .path = "src/data.zig", .text = "// legacy.writeRaw(key)\nconst n = try modern.writeRaw(key);\nconst same = bus.on_write == null;" },
+            },
+        },
+    },
+    .packages = .{
+        .{ .name = "acme-net", .owns = "Everything that talks HTTP" },
+        .{ .name = "acme-ui", .owns = "Pages and components" },
+        .{ .name = "acme-vault", .visibility = .private, .owns = "Saved data and keys" },
+    },
+    .others = .{ .owns = "The rules and texts of one app" },
+    .notes = .{
+        .{ .text = "**Languages:** Zig." },
+        .{ .text = "**Keys:** ask the owner of `acme-vault`.", .visibility = .private },
+    },
+    .private_names = .{"project-bluebird"},
+}
