@@ -12,6 +12,9 @@ on Zig projects. Needs Zig 0.17.1 or newer and nothing else.
 | `placement` | keeps code where the project wants it, from one contract file |
 | `zbox` | builds without network or stray writes, and audits dependencies |
 | `jig wrap` | runs `zig`, and says next to its errors what to write instead |
+| `non-zig` | fails for files of other languages that the repo does not list with a reason |
+
+The library also has `jig.cdp`, which tests pages in a headless Chromium.
 
 A tool never reports a pass that it cannot vouch for. When in doubt it runs the
 tests, or exits with an error.
@@ -36,11 +39,12 @@ All tools need Zig `0.17.1` or newer.
 
 | Tool | Linux | macOS | Windows |
 |---|---|---|---|
-| `affected-tests`, `static-check`, `placement`, `jig wrap` | yes | yes | yes |
+| `affected-tests`, `static-check`, `placement`, `non-zig`, `jig wrap` | yes | yes | yes |
 | `ztest` | yes | yes | no |
 | `zloop` | yes | without resident checks | no |
 | `zbox build` | needs `bwrap` | no, exits `125` | no |
 | `zbox audit-deps`, `zbox check-policy` | yes | yes | no |
+| `jig.cdp` | yes | compiles, not tested | compiles, not tested |
 
 `zloop` uses POSIX sockets, and `ztest` uses POSIX process control. On Windows,
 `zig build` leaves out `ztest`, `zloop` and `zbox`. The full test suite runs on
@@ -317,6 +321,103 @@ Stderr of a watched command passes through a pipe. When it goes to the same file
 as stdout, lines of the two can change places. `zloop` and `zbox` pass over the
 stand-in and need the real `zig` in `PATH`.
 
+## non-zig
+
+Keeps a repo in Zig. A file of another language fails the check unless
+`non_zig_allow.zon` lists it with a reason:
+
+```zig
+.{
+    .entries = .{
+        .{ .path = "web/loader.js", .reason = "a browser starts WebAssembly only from JavaScript" },
+        .{ .path = "tools/bake.py", .category = .legacy_remove, .reason = "waits for the port" },
+        .{ .path = "src/page.zig", .embeds = .javascript, .reason = "asks the page where a button is" },
+    },
+}
+```
+
+- `non-zig [DIR]` - exit `1` for an unlisted file, a listed file that is gone, a
+  path listed twice, or an empty reason
+- `--summary` - count the listed files by category, to watch `legacy_remove` fall
+- `--ext .EXT`, repeatable - ban these extensions instead of `.py`, `.js`, `.mjs`,
+  `.cjs`, `.ts`, `.html`, `.htm`, `.css`, `.sh`, `.bat` and `.ps1`
+- `--exclude DIR`, repeatable - leave out directories of this name, or at this path
+  when it contains a `/`; `.git`, `.zig-cache`, `zig-out`, `zig-pkg`, `.jig-cache`
+  and `.loop` always are
+- `--allow-file PATH`, `--allow-stale` - another list, and no failure for listed
+  files that are gone
+
+A category is `platform_shim`, `legacy_remove`, `embedded_shim` or `fixture`.
+Without one, an entry with `.embeds` counts as `embedded_shim` and any other as
+`platform_shim`. The check goes by file names: it does not look for other languages
+inside Zig files, which [placement](#placement) can do, and it does not read
+`.gitignore`.
+
+In `build.zig`, this adds a `check-non-zig` step:
+
+```zig
+_ = jig.addNonZigCheck(b, b.dependency("jig", .{}), .{ .excluded = &.{"vendor"} });
+```
+
+As a library it is `jig.non_zig.check.check` for lists of paths, and
+`jig.non_zig.repo.checkRepo` for a directory.
+
+## cdp
+
+Browser tests in Zig, over the Chrome DevTools Protocol. They need a Chromium or
+Chrome: the one that `CHROME` names, or else one in `PATH` or in the usual places.
+
+```zig
+const cdp = @import("jig").cdp;
+
+test "the page counts clicks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var environ = try std.testing.environ.createMap(gpa);
+    defer environ.deinit();
+
+    const server = try cdp.serveDir(gpa, io, "zig-out/www", &cdp.static_server.cross_origin_isolation);
+    defer server.deinit();
+    var browser = try cdp.Browser.launch(gpa, io, &environ, .{});
+    defer browser.deinit();
+    var page = try browser.openPage();
+    defer page.deinit();
+
+    const url = try server.url(gpa, "/");
+    defer gpa.free(url);
+    try page.navigate(url);
+    try page.waitForFunction("window.ready", 5_000);
+    try page.clickSelector("#add");
+    const count = try page.evalJson("window.count");
+    defer gpa.free(count);
+    try std.testing.expectEqualStrings("1", count);
+    try std.testing.expectEqual(0, (try page.errors()).len);
+}
+```
+
+| `Page` | Does |
+|---|---|
+| `navigate(url)`, `navigateUntil(url, ready)` | goes to a page and waits until it is loaded, or only parsed |
+| `evalJson(expr)`, `eval(T, expr)` | the value of an expression, after its promise; `problem()` has the exception after `error.ScriptFailed` |
+| `waitForFunction(expr, timeout_ms)` | waits until an expression or a function gives something true |
+| `setViewport(width, height, dpr)` | sets the size in CSS pixels, and the device pixels for each |
+| `clickSelector(selector)`, `clickPoint(x, y)` | clicks as a mouse does; fails for an element that is hidden or covered |
+| `dispatchKey(key, code)` | presses and releases a key |
+| `errors()`, `clearErrors()` | console errors, uncaught exceptions, and files that failed to load |
+| `screenshotPng()` | the bytes of a PNG file |
+| `call(arena, method, params)` | any other command of the protocol |
+
+Every tab has cookies and storage of its own. Dialogs are accepted, because the page
+would stand still until someone answers. `Browser.deinit` kills Chromium, waits
+until its helpers are gone and removes its profile, which is below
+`.zig-cache/cdp`. Pass `.has_no_sandbox = true` as root or in a container without
+user namespaces, and only for pages that you trust.
+
+`static_server.Server.start` takes more options than `serveDir`: files from memory,
+and `.has_no_directory_index = true`, which answers 404 for `/` and `/docs/` as
+plain file hosts do. `requests`, `requestCount` and `clearRequests` tell what the
+browser asked for. A missing `favicon.ico` is a 204.
+
 ## Developing jig
 
 - `zig build audit` - run the tests, the static checks, the proofs and the
@@ -325,6 +426,8 @@ stand-in and need the real `zig` in `PATH`.
 - `zig build test-portable` - only the unit tests that do not need Linux
 - `zig build test-consumer` - build the example project that depends on jig
 - `zig build test-wrap` - only the tests of `jig wrap` around the real compiler
+- `zig build test-browser` - the tests of `cdp` with a real Chromium, which `test` leaves out
+- `zig build check-non-zig` - hold jig to Zig
 - `zig build prove-hints` - prove every built-in hint with the real compiler
 - `zig build check-static` - hold jig to its own static checks
 - `zig build prove-placement` - prove the example contract, and hold jig to it

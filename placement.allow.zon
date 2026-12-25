@@ -1,0 +1,7 @@
+.{
+    .allow = .{
+        .{ .rule = "http.server", .path = "src/cdp/static_server.zig", .count = 2, .reason = "jig has no dependencies, and serves pages under test only on loopback" },
+        .{ .rule = "lang.embedded_js", .path = "src/cdp/page.zig", .count = 12, .reason = "Where an element is, and what covers it, can only be asked in the page" },
+        .{ .rule = "lang.embedded_js", .path = "src/cdp/smoke_test.zig", .count = 9, .reason = "The page that the browser harness is tested with" },
+    },
+}

@@ -15,6 +15,40 @@ pub fn addTestAffected(
     return affected_tests.addTestAffectedStep(b, jig.artifact(affected_tests_cli_name), options);
 }
 
+const non_zig_cli_name = "non-zig";
+
+pub const NonZigOptions = struct {
+    step_name: []const u8 = "check-non-zig",
+    /// Replaces the default list of banned extensions when it is not empty.
+    extensions: []const []const u8 = &.{},
+    /// Names or paths of directories to leave out, besides tool state.
+    excluded: []const []const u8 = &.{},
+    /// Path of the list from the build root. Null reads `non_zig_allow.zon` if it exists.
+    allow_file: ?[]const u8 = null,
+    allow_stale: bool = false,
+};
+
+/// Adds a `check-non-zig` step to a project that depends on jig. It fails for
+/// files of other languages that `non_zig_allow.zon` does not list.
+/// `jig` is `b.dependency("jig", .{})`.
+pub fn addNonZigCheck(b: *std.Build, jig: *std.Build.Dependency, options: NonZigOptions) *std.Build.Step.Run {
+    return addNonZigStep(b, jig.artifact(non_zig_cli_name), options);
+}
+
+fn addNonZigStep(b: *std.Build, cli: *std.Build.Step.Compile, options: NonZigOptions) *std.Build.Step.Run {
+    const run = b.addRunArtifact(cli);
+    run.setCwd(b.path("."));
+    // It reads the whole tree, which the build system does not track.
+    run.has_side_effects = true;
+    run.addArg("--summary");
+    for (options.extensions) |extension| run.addArgs(&.{ "--ext", extension });
+    for (options.excluded) |dir| run.addArgs(&.{ "--exclude", dir });
+    if (options.allow_file) |path| run.addArgs(&.{ "--allow-file", path });
+    if (options.allow_stale) run.addArg("--allow-stale");
+    b.step(options.step_name, "Check that every file of another language is listed with a reason").dependOn(&run.step);
+    return run;
+}
+
 /// Re-exported so dependents can call `@import("jig").fast_check` from
 /// their own build script.
 pub const fast_check = @import("src/fast_check.zig");
@@ -60,6 +94,11 @@ pub fn build(b: *std.Build) void {
     // CLI entry points and OS-boundary wrappers legitimately perform direct I/O.
     run_static_check.addArgs(&.{
         "--exempt", "src/static_check_cli.zig",
+        "--exempt", "src/cdp/browser.zig",
+        "--exempt", "src/cdp/static_server.zig",
+        "--exempt", "src/cdp/websocket.zig",
+        "--exempt", "src/non_zig/cli.zig",
+        "--exempt", "src/non_zig/repo.zig",
         "--exempt", "src/placement/cli.zig",
         "--exempt", "src/placement/repo.zig",
         "--exempt", "src/affected_tests_cli.zig",
@@ -113,6 +152,18 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(placement);
 
+    // Runs on the build host, also when the project is built for another one.
+    const non_zig = b.addExecutable(.{
+        .name = non_zig_cli_name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/non_zig/cli.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }),
+    });
+    b.installArtifact(non_zig);
+    const run_non_zig = addNonZigStep(b, non_zig, .{});
+
     // Runs around every compiler command, so it is always optimized.
     const jig = b.addExecutable(.{
         .name = "jig",
@@ -137,6 +188,24 @@ pub fn build(b: *std.Build) void {
 
     const placement_cli_tests = b.addTest(.{ .root_module = placement.root_module });
     const run_placement_cli_tests = b.addRunArtifact(placement_cli_tests);
+
+    const non_zig_cli_tests = b.addTest(.{ .root_module = non_zig.root_module });
+    const run_non_zig_cli_tests = b.addRunArtifact(non_zig_cli_tests);
+
+    // These need a Chromium, so `test` leaves them out.
+    const browser_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cdp/smoke_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "jig", .module = mod }},
+        }),
+    });
+    const run_browser_tests = b.addRunArtifact(browser_tests);
+    run_browser_tests.setCwd(b.path("."));
+    run_browser_tests.has_side_effects = true;
+    const browser_test_step = b.step("test-browser", "Run the tests of the browser harness with a real Chromium (CHROME names it)");
+    browser_test_step.dependOn(&run_browser_tests.step);
 
     const jig_cli_tests = b.addTest(.{ .root_module = jig.root_module });
     const run_jig_cli_tests = b.addRunArtifact(jig_cli_tests);
@@ -196,6 +265,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_static_check_cli_tests.step);
     test_step.dependOn(&run_placement_cli_tests.step);
     test_step.dependOn(&run_cli_tests.step);
+    test_step.dependOn(&run_non_zig_cli_tests.step);
+    test_step.dependOn(&run_non_zig.step);
     test_step.dependOn(wrap_test_step);
 
     // The example is a package of its own, as a project with a contract would be.
@@ -224,6 +295,7 @@ pub fn build(b: *std.Build) void {
 
     // Compile the library in a plain `zig build` too, without running tests.
     if (has_posix) b.getInstallStep().dependOn(&mod_tests.step);
+    b.getInstallStep().dependOn(&browser_tests.step);
 
     _ = fast_check.addCheckStep(b, .{
         .roots = &.{.{ .name = "jig-check", .root_module = mod }},
@@ -270,6 +342,7 @@ pub fn build(b: *std.Build) void {
     portable_test_step.dependOn(&run_placement_cli_tests.step);
     portable_test_step.dependOn(&run_cli_tests.step);
     portable_test_step.dependOn(&run_jig_cli_tests.step);
+    portable_test_step.dependOn(&run_non_zig_cli_tests.step);
 
     // A package of its own, which uses jig the way a dependent project does.
     const consumer_smoke = std.Build.Step.Run.create(b, "build the example consumer");
@@ -282,6 +355,7 @@ pub fn build(b: *std.Build) void {
 
     const audit_step = b.step("audit", "Run every check of jig that this platform supports");
     audit_step.dependOn(check_static_step);
+    audit_step.dependOn(&run_non_zig.step);
     audit_step.dependOn(prove_hints_step);
     audit_step.dependOn(prove_placement_step);
     audit_step.dependOn(consumer_smoke_step);
