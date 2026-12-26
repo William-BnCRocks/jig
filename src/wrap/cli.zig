@@ -1,5 +1,6 @@
 //! Command line entry point of `jig`. Started under the name `zig`, for example
-//! through a link, it stands in for the compiler.
+//! through a link, it stands in for the compiler. As a copy in a lane, it stands
+//! in for whatever the table of the lane says.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -14,10 +15,12 @@ const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const usage =
     \\usage: jig wrap [--config <file>] -- <zig args...>
     \\       jig wrap [--config <file>] --prove
+    \\       jig lane <run|list|remove|reveal> ..., see jig lane --help
     \\       jig version
     \\
-    \\Runs the real zig with its exit code, stdout and stderr, and adds at most five
-    \\lines that start with "jig hint: " to stderr when it fails.
+    \\jig wrap runs the real zig with its exit code, stdout and stderr, and adds at
+    \\most five lines that start with "jig hint: " to stderr when it fails. jig lane
+    \\runs a command in a workspace of its own, and leaves a receipt.
     \\
     \\  --config <file>  hints of your own, and where the placement contract is
     \\  --prove          compile the examples of every hint with the real zig
@@ -83,11 +86,14 @@ fn run(init: std.process.Init) !u8 {
     const given = try init.minimal.args.toSlice(arena);
     const args = try arena.alloc([]const u8, given.len -| 1);
     for (args, given[given.len - args.len ..]) |*to, from| to.* = from;
+    const name: []const []const u8 = if (given.len > 0) &.{given[0]} else &.{};
+    if (try jig.lane.shim.dispatch(init.gpa, arena, init.io, init.environ_map, try std.mem.concat(arena, []const u8, &.{ name, args }))) |code| return code;
     if (given.len > 0 and wrap.locate.isZigName(given[0])) return wrap.run.run(init.gpa, arena, init.io, .{
         .args = args,
         .is_stand_in = true,
         .environ = init.environ_map,
     });
+    if (args.len > 0 and std.mem.eql(u8, args[0], "lane")) return jig.lane.cli.main(init.gpa, arena, init.io, init.environ_map, args[1..]);
     const command = parse(args) catch {
         std.debug.print("{s}", .{usage});
         return EXIT_USAGE;
