@@ -636,7 +636,26 @@ fn checkEmDash(text: []const u8, path: ?[]const u8, report: *Report) void {
     }
 }
 
-const PreflightFailure = struct { offset: usize, message: []const u8 };
+/// Why a text was not given to the parser.
+pub const PreflightFailure = struct { offset: usize, message: []const u8 };
+
+pub const Parsed = union(enum) {
+    /// The caller owns the tree. It can hold errors.
+    tree: Ast,
+    refused: PreflightFailure,
+};
+
+/// Parses `text` within the bounds of this module, so that no source can exhaust
+/// the stack of the parser, or of the renderer behind it.
+pub fn parseBounded(gpa: Allocator, text: [:0]const u8, mode: Ast.Mode) Allocator.Error!Parsed {
+    if (text.len > MAX_SOURCE_BYTES) return .{ .refused = .{ .offset = 0, .message = "file is larger than MAX_SOURCE_BYTES; split it" } };
+    var tokens: Ast.TokenList = .empty;
+    defer tokens.deinit(gpa);
+    if (try preflight(gpa, text, &tokens)) |failure| return .{ .refused = failure };
+    const tree = try Ast.parseTokens(gpa, text, tokens.slice(), .{ .mode = mode });
+    tokens = .empty; // Owned by the tree now.
+    return .{ .tree = tree };
+}
 
 /// Tokenizes `text` for the parser while bounding everything that drives parser
 /// stack depth or token memory.

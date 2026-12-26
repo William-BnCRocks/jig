@@ -268,7 +268,10 @@ const Fixture = struct {
         try testing.expectEqual(expected.len, lines.len);
         for (expected, lines) |want, have| {
             errdefer std.debug.print("want: {s}\n", .{want});
-            try testing.expect(std.mem.find(u8, have, want) != null);
+            // Paths come out the way the compiler writes them on this platform.
+            const plain = try arena.dupe(u8, have);
+            std.mem.replaceScalar(u8, plain, std.fs.path.sep, '/');
+            try testing.expect(std.mem.find(u8, plain, want) != null);
         }
     }
 };

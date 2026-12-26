@@ -1,7 +1,8 @@
 # jig
 
 Command line tools that give people and coding agents fast, trustworthy feedback
-on Zig projects. Needs Zig 0.17.1 or newer and nothing else.
+on Zig projects. Needs Zig 0.17.1 or newer. The one package it uses, `turret`, is
+fetched by the first build.
 
 | Tool | Does |
 |---|---|
@@ -13,6 +14,7 @@ on Zig projects. Needs Zig 0.17.1 or newer and nothing else.
 | `zbox` | builds without network or stray writes, and audits dependencies |
 | `jig wrap` | runs `zig`, and says next to its errors what to write instead |
 | `non-zig` | fails for files of other languages that the repo does not list with a reason |
+| `jig exec`, `jig mcp` | runs one script that searches, edits and checks a repo |
 
 A tool never reports a pass that it cannot vouch for. When in doubt it runs the
 tests, or exits with an error.
@@ -37,7 +39,7 @@ All tools need Zig `0.17.1` or newer.
 
 | Tool | Linux | macOS | Windows |
 |---|---|---|---|
-| `affected-tests`, `static-check`, `placement`, `non-zig`, `jig wrap` | yes | yes | yes |
+| `affected-tests`, `static-check`, `placement`, `non-zig`, `jig` | yes | yes | yes |
 | `ztest` | yes | yes | no |
 | `zloop` | yes | without resident checks | no |
 | `zbox build` | needs `bwrap` | no, exits `125` | no |
@@ -359,6 +361,87 @@ _ = jig.addNonZigCheck(b, b.dependency("jig", .{}), .{ .excluded = &.{"vendor"} 
 As a library it is `jig.non_zig.check.check` for lists of paths, and
 `jig.non_zig.repo.checkRepo` for a directory.
 
+## Scripts for agents
+
+An agent that looks for a declaration, edits it and checks the result usually makes
+one tool call for each step, and reads every result on the way. `jig exec` runs all
+of it as one script, in the small language of
+[turret](https://github.com/William-BnCRocks/turret), and returns only what the
+script returns:
+
+```
+let found = jig.symbols({ path: "src", name: "isBanned", kind: "fn" })
+if found.total != 1 { fail("expected one declaration") }
+let edited = jig.edit({ dry_run: false, ops: [
+    { kind: "rename_ident", path: "src", old: "isBanned", new: "hasBannedExtension" },
+] })
+if !edited.ok { return edited.problems }
+return jig.check({ kind: "zig" }).findings
+```
+
+- `jig exec [--allow-mutate] <file|->`, or `-e <script>` - run a script; exits `0`
+  when it is done, `1` when it failed, `2` for wrong usage, `3` when it is paused
+- `jig resume <snapshot> <wait-key> [<json>|--error <text>]` - go on with a paused one
+- `jig discover [<words>...]` - show the signatures
+- `jig mcp [--allow-mutate]` - serve `exec`, `resume` and `discover` over MCP on stdio
+
+| Call | Does |
+|---|---|
+| `jig.find` | finds lines with a text, or lists files |
+| `jig.symbols` | lists functions, types, constants and tests with their lines |
+| `jig.read` | reads a range of lines |
+| `jig.edit` | edits several files at once, see [below](#edits) |
+| `jig.check` | runs `non_zig`, `placement`, `static_check`, `affected_tests` or `zig`, with findings of one shape |
+| `jig.pause` | stops until `resume` brings a value |
+
+Without `--allow-mutate`, `jig.edit` only does dry runs, and `jig.check` runs no
+build steps but `check` and `test-affected`. These two still run the build script
+and the tests of the project, with your permissions. Paths that leave the repo, go
+through a link or lead into `.git`, caches and fetched packages are refused.
+
+Every answer has a receipt with the SHA-256 of each file that the script changed.
+It is recorded outside of the script, so it is there also when the script fails
+later, runs out of time or returns too much. `zig` and `affected_tests` pass by exit
+code only, never by what they print.
+
+A paused script is kept in `.jig-cache/codemode/`, which ignores itself in git, with
+all its variables. It can go on in another process, and only once.
+
+`zig build eval-codemode` measures the example above, with `static_check` as the
+check, on a copy of four files of jig, over MCP:
+
+| | Requests | Bytes sent | Bytes received |
+|---|---|---|---|
+| one call at a time | 3 | 587 | 11089 |
+| one script | 1 | 696 | 343 |
+
+Most of that comes from the list of declarations and the diff, which the script
+looks at and does not hand on. A script that returns everything saves requests only.
+
+### Edits
+
+| `kind` | Does |
+|---|---|
+| `exact` | replaces `old` with `new` in one file, where it must occur `count` times, or once |
+| `rename_ident` | renames every identifier `old`, never in strings or comments |
+| `strip_comments` | removes all comments, doc comments included |
+| `replace_all` | replaces every `old`, in strings and comments too; `count` is checked when given |
+
+All but `exact` also take a directory or a glob such as `src/**/*.zig`. Every
+operation looks at the files as they were, so the order does not matter, and two
+that touch the same text are refused. The result is worked out in memory first.
+When an operation does not fit, or a `.zig` or `.zon` file would no longer parse,
+nothing is written. Changed Zig files are formatted like `zig fmt` does.
+
+- A rename goes by name and does not know scopes. It also renames an unrelated
+  field or local of the same name, and does not notice when `new` is taken. Follow
+  it with `jig.check({ kind: "zig" })`.
+- Files are replaced one by one, each from a finished temporary file. When one
+  cannot be replaced, the ones before it get their old text back. A crash or a kill
+  between two of them leaves some files new and the rest old.
+
+As a library, these are `jig.edit` and `jig.codemode`.
+
 ## Developing jig
 
 - `zig build audit` - run the tests, the static checks, the proofs and the
@@ -367,6 +450,8 @@ As a library it is `jig.non_zig.check.check` for lists of paths, and
 - `zig build test-portable` - only the unit tests that do not need Linux
 - `zig build test-consumer` - build the example project that depends on jig
 - `zig build test-wrap` - only the tests of `jig wrap` around the real compiler
+- `zig build test-codemode` - only the tests of `jig exec` and `jig mcp` as programs
+- `zig build eval-codemode` - measure what one script saves over single calls
 - `zig build check-non-zig` - hold jig to Zig
 - `zig build prove-hints` - prove every built-in hint with the real compiler
 - `zig build check-static` - hold jig to its own static checks

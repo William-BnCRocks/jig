@@ -66,6 +66,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // The script engine behind `jig exec` and `jig mcp`.
+    const turret = b.dependency("turret", .{ .target = target, .optimize = optimize }).module("turret");
+    mod.addImport("turret", turret);
 
     const ztest = b.addExecutable(.{
         .name = "ztest",
@@ -99,6 +102,8 @@ pub fn build(b: *std.Build) void {
         "--exempt", "src/placement/cli.zig",
         "--exempt", "src/placement/repo.zig",
         "--exempt", "src/affected_tests_cli.zig",
+        "--exempt", "src/codemode/checks.zig",
+        "--exempt", "src/codemode/cli.zig",
         "--exempt", "src/sandbox/cli.zig",
         "--exempt", "src/sandbox/runner.zig",
         "--exempt", "src/test_loop/cli.zig",
@@ -192,6 +197,18 @@ pub fn build(b: *std.Build) void {
     const jig_cli_tests = b.addTest(.{ .root_module = jig.root_module });
     const run_jig_cli_tests = b.addRunArtifact(jig_cli_tests);
 
+    // Runs on the build host, and hashes every source file, so it is always
+    // optimized.
+    const cli = b.addExecutable(.{
+        .name = affected_tests_cli_name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/affected_tests_cli.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }),
+    });
+    b.installArtifact(cli);
+
     // These run the built `jig` around the compiler of this build.
     const wrap_paths = b.addOptions();
     wrap_paths.addOptionPath("jig", jig.getEmittedBin());
@@ -212,6 +229,40 @@ pub fn build(b: *std.Build) void {
     wrap_test_step.dependOn(&run_jig_cli_tests.step);
     wrap_test_step.dependOn(&run_wrap_tests.step);
 
+    // These run the built `jig` and `affected-tests` on small projects.
+    const codemode_paths = b.addOptions();
+    codemode_paths.addOptionPath("jig", jig.getEmittedBin());
+    codemode_paths.addOptionPath("affected_tests", cli.getEmittedBin());
+    codemode_paths.addOption([]const u8, "zig", b.graph.zig_exe);
+    const codemode_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/codemode/e2e_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    codemode_tests.root_module.addOptions("paths", codemode_paths);
+    const run_codemode_tests = b.addRunArtifact(codemode_tests);
+    run_codemode_tests.setCwd(b.path("."));
+
+    const codemode_eval = b.addExecutable(.{
+        .name = "codemode-eval",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/codemode_eval/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "jig", .module = mod }},
+        }),
+    });
+    const run_codemode_eval = b.addRunArtifact(codemode_eval);
+    run_codemode_eval.setCwd(b.path("."));
+    run_codemode_eval.has_side_effects = true;
+    b.step("eval-codemode", "Measure what one script saves over single calls").dependOn(&run_codemode_eval.step);
+
+    const codemode_test_step = b.step("test-codemode", "Run only the tests of `jig exec` and `jig mcp` as programs");
+    codemode_test_step.dependOn(&run_codemode_tests.step);
+    codemode_test_step.dependOn(&run_codemode_eval.step);
+
     const prove_hints = b.addRunArtifact(jig);
     prove_hints.addArgs(&.{ "wrap", "--prove" });
     prove_hints.setEnvironmentVariable("JIG_REAL_ZIG", b.graph.zig_exe);
@@ -219,18 +270,6 @@ pub fn build(b: *std.Build) void {
     prove_hints.has_side_effects = true;
     const prove_hints_step = b.step("prove-hints", "Prove every built-in hint of `jig wrap` with the compiler");
     prove_hints_step.dependOn(&prove_hints.step);
-
-    // Runs on the build host, and hashes every source file, so it is always
-    // optimized.
-    const cli = b.addExecutable(.{
-        .name = affected_tests_cli_name,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/affected_tests_cli.zig"),
-            .target = b.graph.host,
-            .optimize = .safe,
-        }),
-    });
-    b.installArtifact(cli);
 
     // Most of these tests hash the compiler, so they are always optimized too.
     const cli_tests = b.addTest(.{
@@ -250,6 +289,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_non_zig_cli_tests.step);
     test_step.dependOn(&run_non_zig.step);
     test_step.dependOn(wrap_test_step);
+    test_step.dependOn(codemode_test_step);
 
     // The example is a package of its own, as a project with a contract would be.
     const prove_placement = std.Build.Step.Run.create(b, "prove the example contract");
@@ -301,9 +341,15 @@ pub fn build(b: *std.Build) void {
     const zloop_check_step = b.step("check-zloop", "Compile the unit tests for `zloop check --step check-zloop`");
     zloop_check_step.dependOn(&zloop_check.step);
 
+    b.step("test-root", "Run only the tests of the library").dependOn(&run_mod_tests.step);
+    b.step("test-affected-tests-cli", "Run only the tests of `affected-tests`").dependOn(&run_cli_tests.step);
+
     // The CLI is a second root file, which default discovery does not find.
     const affected_options: TestAffectedOptions = .{
         .optimize = optimize,
+        // Only the build script knows where `turret` is.
+        .exec = "{zig} build test-{name} -Doptimize={optimize}",
+        .externals = &.{"turret"},
         .targets = &.{
             .{ .name = "root", .path = "src/root.zig" },
             .{ .name = "affected-tests-cli", .path = "src/affected_tests_cli.zig" },
@@ -318,12 +364,25 @@ pub fn build(b: *std.Build) void {
     check_targets.expectStdOutMatch(" affected-tests-cli ");
     test_step.dependOn(&check_targets.step);
 
+    // On Linux, `test` runs these with the rest of the library.
+    const portable_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/portable_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "turret", .module = turret }},
+        }),
+    });
+    const run_portable_tests = b.addRunArtifact(portable_tests);
+
     const portable_test_step = b.step("test-portable", "Run the unit tests that do not need Linux");
     portable_test_step.dependOn(&run_static_check_cli_tests.step);
     portable_test_step.dependOn(&run_placement_cli_tests.step);
     portable_test_step.dependOn(&run_cli_tests.step);
     portable_test_step.dependOn(&run_jig_cli_tests.step);
     portable_test_step.dependOn(&run_non_zig_cli_tests.step);
+    portable_test_step.dependOn(&run_portable_tests.step);
+    portable_test_step.dependOn(codemode_test_step);
 
     // A package of its own, which uses jig the way a dependent project does.
     const consumer_smoke = std.Build.Step.Run.create(b, "build the example consumer");

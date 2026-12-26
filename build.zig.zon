@@ -3,7 +3,12 @@
     .version = "0.1.0",
     .fingerprint = 0xdde8b3f1ca81c425,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .turret = .{
+            .url = "git+https://github.com/William-BnCRocks/turret#36c699b9075c7742634ea0d6a33f279acf897fbb",
+            .hash = "turret-0.1.0-Y5RgE1HlCQAglueuLUVt-g5AFkWc8ClLYyWSGvtnCfUm",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",
