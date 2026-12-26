@@ -329,7 +329,7 @@ that should see only some files.
 - `jig lane list` - name, state, mode, profile and workspace of each lane
 - `jig lane remove <name> [--force]` - refuses while the lane runs, and without
   `--force` when changes, or commits that no other branch, tag or remote has, would
-  be lost
+  be lost. Files that git ignores do not count, because most are build output
 - `jig lane reveal --key <file>` - print which staged file is which
 
 | Mode | Option | Workspace |
@@ -372,8 +372,9 @@ the top of the repo. Without one, `jig lane run -- <cmd...>` makes a worktree:
 ```
 
 - **Directories.** Lanes are kept in `.jig-lanes/<repo>` next to the main checkout,
-  or in `.root` or `--root`. `TMPDIR`, `TEMP` and `TMP` name a directory next to the
-  workspace, which is never inside of the checkout.
+  or in `.root` or `--root`, and never inside of a git repository. `TMPDIR`, `TEMP`
+  and `TMP` name a directory in the lane. That is next to the workspace, except with
+  `.in_place`, where the two can be on different file systems.
 - **Shims** come first in `PATH`. `.wrap_zig` is [`jig wrap`](#jig-wrap), `.deny`
   prints its message and exits `126`, and `.exec` runs another program with the
   arguments added. Each is a copy of `jig`, so they work on Windows too. A program
@@ -386,8 +387,9 @@ the top of the repo. Without one, `jig lane run -- <cmd...>` makes a worktree:
 - **Staged files** keep their path below the working directory. With
   `.neutral_names`, they are called `file-01.zig` and `pair-01/A.zig`, and with
   `.shuffle_pairs`, the system's random numbers decide which file of a pair is A.
-  All have the same date. Links are refused. The key that tells them apart is
-  outside of the lane, in `.keys` of the lanes directory.
+  All have the same date. Links are refused, also as a directory in the path. The
+  key that tells them apart is outside of the lane, in `.keys` of the lanes
+  directory. It has a digest of each, by which `remove` notices a changed file.
 
 `receipt.json` in the lane has the profile, the base and head commit, whether
 there were changes left, how the command and each hook ended, and how often each

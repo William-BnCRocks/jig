@@ -7,6 +7,7 @@ const Io = std.Io;
 const Environ = std.process.Environ;
 const path = std.fs.path;
 const config = @import("config.zig");
+const git = @import("git.zig");
 const place = @import("place.zig");
 const receipt_ns = @import("receipt.zig");
 const shim = @import("shim.zig");
@@ -102,6 +103,8 @@ const Lane = struct {
     /// For everything that runs in the lane.
     environ: Environ.Map,
     receipt: Receipt,
+    /// Whether the branch in `receipt` was made for this lane.
+    owns_branch: bool = false,
 
     fn assertInvariants(self: *const Lane) void {
         std.debug.assert(config.isName(self.layout.name));
@@ -112,6 +115,10 @@ const Lane = struct {
         const owner = self.owner;
         const arena = owner.arena;
         if (try place.exists(owner.io, self.layout.dir)) return self.failTaken();
+        // In any other one, what is written to the temp directory would show up.
+        if (try place.checkoutOf(arena, owner.io, owner.root)) |top| {
+            return owner.fail("{s} is inside of the git repository {s}; name a directory outside of it with --root", .{ owner.root, top });
+        }
         if (owner.repo) |*repo| {
             for ([_][]const u8{ repo.top, repo.main() }) |top| try self.keepOut(top);
         }
@@ -121,7 +128,7 @@ const Lane = struct {
                 const base = self.request.base orelse self.profile.base;
                 const commit = try owner.vcs().commit(repo.top, base) orelse return owner.fail("'{s}' is no commit of {s}", .{ base, repo.top });
                 const branch = try arena.print("lane/{s}", .{self.layout.name});
-                if (try owner.vcs().commit(repo.top, try arena.print("refs/heads/{s}", .{branch})) != null) {
+                if (try owner.vcs().commit(repo.top, try git.refOf(arena, branch)) != null) {
                     return owner.fail("there is a branch {s} already; delete it, or choose another --name", .{branch});
                 }
                 self.receipt.git = .{
@@ -144,9 +151,6 @@ const Lane = struct {
                 return .in_place;
             },
             .staged_files => {
-                if (try place.checkoutOf(arena, owner.io, owner.root)) |top| {
-                    return owner.fail("{s} is inside of the git repository {s}; name a directory outside of it with --root", .{ owner.root, top });
-                }
                 const files = try self.stagedFiles();
                 if (files.len + self.request.pairs.len == 0) return owner.fail("name the files with --stage or --pair", .{});
                 const swapped = try arena.alloc(bool, self.request.pairs.len);
@@ -221,19 +225,28 @@ const Lane = struct {
     /// Undoes `create` and `fill`.
     fn discard(self: *Lane) void {
         const owner = self.owner;
-        if (self.receipt.mode == .git_worktree) {
-            if (self.receipt.git) |*info| {
-                const vcs = owner.vcs();
-                _ = vcs.run(info.common_dir, &.{ "worktree", "remove", "--force", "--force", self.layout.work }) catch {};
-                // `check` made sure that there was none of this name.
-                _ = vcs.run(info.common_dir, &.{ "branch", "-D", "--", info.branch.? }) catch {};
-            }
-        }
+        self.discardWorktree() catch |err| {
+            if (err != error.Reported) owner.log.print("jig lane: the worktree is left behind: {t}\n", .{err}) catch {};
+        };
         const cwd = Io.Dir.cwd();
         cwd.deleteFile(owner.io, self.layout.key) catch {};
         cwd.deleteTree(owner.io, self.layout.dir) catch |err| {
             owner.log.print("jig lane: {s} is left behind: {t}\n", .{ self.layout.dir, err }) catch {};
         };
+    }
+
+    /// Leaves alone what `fill` found instead of making it.
+    fn discardWorktree(self: *const Lane) !void {
+        if (!self.owns_branch) return;
+        const vcs = self.owner.vcs();
+        const info = &self.receipt.git.?;
+        // Without it, `git` can still have an older worktree of that path on record.
+        if (try place.exists(self.owner.io, self.layout.work)) {
+            _ = try vcs.run(info.common_dir, &.{ "worktree", "remove", "--force", "--force", self.layout.work });
+        }
+        const branch = info.branch.?;
+        const deleted = try vcs.deleteBranch(info.common_dir, branch, info.base_commit.?);
+        if (!deleted.passed) return self.owner.fail("the branch {s} is left behind:\n{s}", .{ branch, deleted.stderr });
     }
 
     fn fill(self: *Lane, source: *const Source) !void {
@@ -242,22 +255,28 @@ const Lane = struct {
         switch (source.*) {
             .in_place => {},
             .git_worktree => |commit| {
-                const branch = self.receipt.git.?.branch.?;
-                const result = try owner.vcs().run(owner.repo.?.top, &.{ "worktree", "add", "--quiet", "--no-track", "-b", branch, self.layout.work, commit });
+                const info = &self.receipt.git.?;
+                const branch = info.branch.?;
+                // `worktree add -b` would not say whether it made the branch.
+                const made = try owner.vcs().createBranch(info.common_dir, branch, commit);
+                if (!made.passed) return owner.fail("git could not make the branch {s}:\n{s}", .{ branch, made.stderr });
+                self.owns_branch = true;
+                const result = try owner.vcs().run(owner.repo.?.top, &.{ "worktree", "add", "--quiet", self.layout.work, branch });
                 if (!result.passed) return owner.fail("git could not add the worktree:\n{s}", .{result.stderr});
             },
             .staged_files => |items| {
                 try Io.Dir.cwd().createDir(io, self.layout.work, private_dir);
                 var work = try Io.Dir.cwd().openDir(io, self.layout.work, .{ .iterate = true });
                 defer work.close(io);
-                for (items) |*item| stage.copy(owner.arena, io, owner.cwd, work, item) catch |err| switch (err) {
+                const staged = try owner.arena.dupe(stage.Item, items);
+                for (staged) |*item| item.digest = stage.copy(owner.arena, io, owner.cwd, work, item) catch |err| switch (err) {
                     error.IsLink => return owner.fail("{s} is a link, or behind one; only regular files are staged", .{item.source}),
                     error.NotRegularFile => return owner.fail("{s} is not a regular file", .{item.source}),
                     error.PathAlreadyExists => return owner.fail("two files would be staged as {s}", .{item.staged}),
                     else => return owner.fail("cannot stage {s}: {t}", .{ item.source, err }),
                 };
                 try stage.hideTimes(owner.arena, io, work);
-                try self.saveKey(items);
+                try self.saveKey(staged);
             },
         }
         try shim.install(owner, &self.layout, self.profile.shims);

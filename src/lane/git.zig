@@ -1,6 +1,7 @@
 //! The few questions a lane has for `git`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Environ = std.process.Environ;
@@ -105,24 +106,105 @@ pub const Git = struct {
     }
 
     /// Whether one of `commits` leads to work that would be lost with `branch`:
-    /// a commit that neither `base` nor any other branch, tag or remote has.
+    /// a commit that no other branch, tag or remote has, wherever it was made.
     /// Null when `git` cannot tell.
-    pub fn hasUnmerged(self: *const Git, common_dir: []const u8, commits: []const []const u8, branch: ?[]const u8, base: ?[]const u8) !?bool {
+    pub fn hasUnmerged(self: *const Git, common_dir: []const u8, commits: []const []const u8, branch: []const u8) !?bool {
         if (commits.len == 0) return false;
         var args: std.ArrayList([]const u8) = .empty;
         try args.appendSlice(self.arena, &.{ "rev-list", "--max-count=1" });
         try args.appendSlice(self.arena, commits);
-        try args.append(self.arena, "--not");
-        if (base) |start| try args.append(self.arena, start);
-        // Counts for the next option only.
-        if (branch) |name| try args.append(self.arena, try self.arena.print("--exclude={s}", .{name}));
-        try args.appendSlice(self.arena, &.{ "--branches", "--tags", "--remotes" });
+        // The exclusion counts for the next option only.
+        try args.appendSlice(self.arena, &.{ "--not", try self.arena.print("--exclude={s}", .{branch}), "--branches", "--tags", "--remotes" });
         const result = try self.run(common_dir, args.items);
         return if (result.passed) result.stdout.len > 0 else null;
     }
+
+    /// Makes `branch`, and fails when there is one already, even if it was made
+    /// a moment ago.
+    pub fn createBranch(self: *const Git, common_dir: []const u8, branch: []const u8, start: []const u8) !Result {
+        return self.run(common_dir, &.{ "branch", "--no-track", branch, start });
+    }
+
+    /// Deletes `branch`, and fails when it is not at `tip`, so that no commit is
+    /// lost that the caller does not know about.
+    pub fn deleteBranch(self: *const Git, common_dir: []const u8, branch: []const u8, tip: []const u8) !Result {
+        const result = try self.run(common_dir, &.{ "update-ref", "--no-deref", "-d", try refOf(self.arena, branch), tip });
+        // As `git branch -D` does. Most branches have no section.
+        if (result.passed) _ = try self.run(common_dir, &.{ "config", "--remove-section", try self.arena.print("branch.{s}", .{branch}) });
+        return result;
+    }
+
+    /// All worktrees that `git` has on record, also those whose directory is
+    /// gone. Null when `git` cannot tell.
+    pub fn worktrees(self: *const Git, common_dir: []const u8) !?[]const Worktree {
+        const result = try self.run(common_dir, &.{ "worktree", "list", "--porcelain" });
+        return if (result.passed) try parseWorktrees(self.arena, result.stdout) else null;
+    }
 };
 
+pub const Worktree = struct {
+    /// As `git` writes it, so compare it with `isAt`.
+    path: []const u8,
+    /// Null on a branch without a commit. Zeros when `git` cannot read it, which
+    /// no command takes for a commit.
+    head: ?[]const u8 = null,
+    /// Null when `head` is detached.
+    branch: ?[]const u8 = null,
+
+    pub fn isAt(self: *const Worktree, path: []const u8) bool {
+        if (builtin.os.tag != .windows) return std.mem.eql(u8, self.path, path);
+        if (self.path.len != path.len) return false;
+        return for (self.path, path) |a, b| {
+            if (std.ascii.toLower(a) != std.ascii.toLower(b) and !(std.fs.path.isSep(a) and std.fs.path.isSep(b))) break false;
+        } else true;
+    }
+};
+
+fn parseWorktrees(arena: Allocator, text: []const u8) Allocator.Error![]const Worktree {
+    var all: std.ArrayList(Worktree) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.cutPrefix(u8, line, "worktree ")) |path| try all.append(arena, .{ .path = path });
+        if (all.items.len == 0) continue;
+        const last = &all.items[all.items.len - 1];
+        if (std.mem.cutPrefix(u8, line, "HEAD ")) |hash| last.head = hash;
+        if (std.mem.cutPrefix(u8, line, "branch " ++ branch_prefix)) |name| {
+            last.branch = name;
+            if (last.head) |hash| if (std.mem.trim(u8, hash, "0").len == 0) {
+                last.head = null;
+            };
+        }
+    }
+    return all.items;
+}
+
+const branch_prefix = "refs/heads/";
+
+/// The full name of `branch`, which stands for nothing else.
+pub fn refOf(arena: Allocator, branch: []const u8) Allocator.Error![]const u8 {
+    return std.mem.concat(arena, u8, &.{ branch_prefix, branch });
+}
+
 const testing = std.testing;
+
+test "worktrees are read with their branch, or their detached commit" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const zeros = "0000000000000000000000000000000000000000";
+    const found = try parseWorktrees(arena_state.allocator(), "worktree /r/my app\nHEAD 12ab\nbranch refs/heads/main\n\n" ++
+        "worktree /w/gone\nHEAD 34cd\ndetached\nprunable gitdir file points to non-existent location\n\n" ++
+        "worktree /w/new\nHEAD " ++ zeros ++ "\nbranch refs/heads/lane/new\n\n" ++
+        "worktree /w/broken\nHEAD " ++ zeros ++ "\ndetached\n\nworktree /r/bare\nbare");
+    try testing.expectEqualDeep(&[_]Worktree{
+        .{ .path = "/r/my app", .head = "12ab", .branch = "main" },
+        .{ .path = "/w/gone", .head = "34cd" },
+        .{ .path = "/w/new", .branch = "lane/new" },
+        .{ .path = "/w/broken", .head = zeros },
+        .{ .path = "/r/bare" },
+    }, found);
+    try testing.expect(found[1].isAt("/w/gone") and !found[1].isAt("/w/gon"));
+    try testing.expectEqual(builtin.os.tag == .windows, found[1].isAt("\\W\\gone"));
+}
 
 test "the main worktree is found from the shared directory" {
     const linked: Repo = .{ .top = "/w/fix", .common_dir = "/r/app/.git" };

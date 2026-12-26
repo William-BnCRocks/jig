@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const config = @import("config.zig");
+const git = @import("git.zig");
 const place = @import("place.zig");
 const receipt_ns = @import("receipt.zig");
 const stage = @import("stage.zig");
@@ -67,8 +68,8 @@ pub fn remove(owner: *const place.Place, name: []const u8, force: bool, out: *Io
     switch (receipt.mode) {
         // The directory is not ours.
         .in_place => {},
-        .staged_files => if (!force and try hasNewFiles(owner, &layout)) {
-            return owner.fail("{s} has files that were not staged; copy them from {s}, or use --force", .{ name, layout.work });
+        .staged_files => if (!force and try hasOwnFiles(owner, &layout)) {
+            return owner.fail("{s} has files that were not staged, or were changed since; copy them from {s}, or use --force", .{ name, layout.work });
         },
         .git_worktree => try removeWorktree(owner, &layout, &receipt, force, out),
     }
@@ -83,17 +84,32 @@ fn removeWorktree(owner: *const place.Place, layout: *const place.Layout, receip
     const vcs = owner.vcs();
     const has_work = try place.exists(owner.io, layout.work);
     const branch = info.branch orelse return owner.fail("the receipt of {s} names no branch", .{layout.name});
-    const tip = try vcs.commit(info.common_dir, try owner.arena.print("refs/heads/{s}", .{branch}));
+    if (!force and has_work) {
+        const dirty = try vcs.isDirty(layout.work) orelse return owner.fail("git cannot tell whether {s} has changes; use --force to remove it anyway", .{layout.work});
+        if (dirty) return owner.fail("{s} has changes without a commit in {s}; commit them, or use --force", .{ layout.name, layout.work });
+    }
 
+    // After the changes, which could become a commit in between.
+    const worktrees = try vcs.worktrees(info.common_dir);
+    const registered: ?*const git.Worktree = for (worktrees orelse &.{}) |*worktree| {
+        if (worktree.isAt(layout.work)) break worktree;
+    } else null;
+    for (worktrees orelse &.{}) |*worktree| if (worktree != registered and worktree.branch != null and std.mem.eql(u8, worktree.branch.?, branch)) {
+        return owner.fail("{s} is checked out in {s}; choose another branch there first", .{ branch, worktree.path });
+    };
+    // The worktree can be on a commit that is on no branch. `git` still knows
+    // which when the directory is gone, and after that only the receipt does.
+    const head = if (registered) |worktree|
+        worktree.head
+    else if (has_work)
+        try vcs.commit(layout.work, "HEAD")
+    else
+        try vcs.commit(info.common_dir, info.head_commit orelse "");
+    const tip = try vcs.commit(info.common_dir, try git.refOf(owner.arena, branch));
     var commits: std.ArrayList([]const u8) = .empty;
-    if (tip) |commit| try commits.append(owner.arena, commit);
-    if (has_work) if (try vcs.commit(layout.work, "HEAD")) |commit| try commits.append(owner.arena, commit);
-    const unmerged = try vcs.hasUnmerged(info.common_dir, commits.items, branch, info.base_commit);
+    for ([_]?[]const u8{ tip, head }) |found| if (found) |commit| try commits.append(owner.arena, commit);
+    const unmerged = if (worktrees == null) null else try vcs.hasUnmerged(info.common_dir, commits.items, branch);
     if (!force) {
-        if (has_work) {
-            const dirty = try vcs.isDirty(layout.work) orelse return owner.fail("git cannot tell whether {s} has changes; use --force to remove it anyway", .{layout.work});
-            if (dirty) return owner.fail("{s} has changes without a commit in {s}; commit them, or use --force", .{ layout.name, layout.work });
-        }
         if (unmerged orelse return owner.fail("git cannot tell whether {s} is merged; use --force to remove it anyway", .{branch})) {
             return owner.fail("{s} has commits that no other branch, tag or remote has; merge or push them, or use --force", .{branch});
         }
@@ -103,19 +119,30 @@ fn removeWorktree(owner: *const place.Place, layout: *const place.Layout, receip
     const removed = try vcs.run(info.common_dir, &.{ "worktree", "remove", "--force", "--force", layout.work });
     if (!removed.passed and try place.exists(owner.io, layout.work)) return owner.fail("git could not remove the worktree:\n{s}", .{removed.stderr});
     const commit = tip orelse return;
-    const deleted = try vcs.run(info.common_dir, &.{ "branch", "-D", "--", branch });
-    if (!deleted.passed) return owner.fail("git could not delete {s}:\n{s}", .{ branch, deleted.stderr });
+    const deleted = try vcs.deleteBranch(info.common_dir, branch, commit);
+    if (!deleted.passed) return owner.fail("git did not delete {s}, which was at {s}; if it has new commits, remove the lane again to check them:\n{s}", .{ branch, commit, deleted.stderr });
     // Until git cleans up, `git branch <name> <commit>` brings it back.
     if (unmerged orelse true) try out.print("deleted {s}, which was at {s}\n", .{ branch, commit });
 }
 
-fn hasNewFiles(owner: *const place.Place, layout: *const place.Layout) !bool {
+/// Whether the workspace has more than what was staged.
+fn hasOwnFiles(owner: *const place.Place, layout: *const place.Layout) !bool {
     var work = Io.Dir.cwd().openDir(owner.io, layout.work, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
     defer work.close(owner.io);
-    return stage.hasNewFiles(owner.arena, owner.io, work);
+    // Without a key, nothing says that a file is a copy.
+    const items = if (readKey(owner.arena, owner.io, layout.key)) |key| key.items else |err| switch (err) {
+        error.FileNotFound => &.{},
+        error.OutOfMemory => |e| return e,
+        else => return owner.fail("cannot read {s}, which says what was staged: {t}; use --force to remove {s} anyway", .{ layout.key, err, layout.name }),
+    };
+    return stage.hasOwnFiles(owner.arena, owner.io, work, items);
+}
+
+fn readKey(arena: Allocator, io: Io, file: []const u8) !stage.Key {
+    return stage.Key.parse(arena, try Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(stage.MAX_KEY_BYTES)));
 }
 
 fn read(owner: *const place.Place, layout: *const place.Layout) !Receipt {
@@ -137,10 +164,7 @@ fn isRunning(io: Io, layout: *const place.Layout) !bool {
 
 /// Prints which staged file is which.
 pub fn reveal(arena: Allocator, io: Io, file: []const u8, out: *Io.Writer, log: *Io.Writer) !void {
-    const key = parsed: {
-        const source = Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(stage.MAX_KEY_BYTES)) catch |err| break :parsed err;
-        break :parsed stage.Key.parse(arena, source);
-    } catch |err| {
+    const key = readKey(arena, io, file) catch |err| {
         try log.print("jig lane: {s} is no key: {t}\n", .{ file, err });
         return error.Reported;
     };

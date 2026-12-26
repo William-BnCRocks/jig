@@ -181,14 +181,21 @@ pub fn resolve(arena: Allocator, io: Io, absolute: []const u8) ![]const u8 {
 }
 
 /// The closest of `dir` and its parents that has a `.git`, which in a linked
-/// worktree or a submodule is a file.
+/// worktree or a submodule is a file, or that is a bare repository.
 pub fn checkoutOf(arena: Allocator, io: Io, dir: []const u8) !?[]const u8 {
     var parent = dir;
     for (0..MAX_PARENTS) |_| {
-        if (try exists(io, try path.join(arena, &.{ parent, ".git" }))) return parent;
+        if (try exists(io, try path.join(arena, &.{ parent, ".git" })) or try isBareRepo(arena, io, parent)) return parent;
         parent = path.dirname(parent) orelse return null;
     }
     return error.NameTooLong;
+}
+
+/// By what `git` itself looks for.
+fn isBareRepo(arena: Allocator, io: Io, dir: []const u8) !bool {
+    return for ([_][]const u8{ "HEAD", "objects", "refs" }) |name| {
+        if (!try exists(io, try path.join(arena, &.{ dir, name }))) break false;
+    } else true;
 }
 
 /// Whether `inner` is `outer` or below it. Both are absolute.
@@ -235,6 +242,15 @@ test "a checkout is found by its .git, also when that is a file" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "a/.git", .data = "gitdir: elsewhere\n" });
     const inner = try path.join(arena, &.{ root, "a", "b" });
     try testing.expectEqualStrings(try path.join(arena, &.{ root, "a" }), (try checkoutOf(arena, testing.io, inner)).?);
+
+    // A bare one has none, and is one with all of its parts only.
+    try tmp.dir.createDirPath(testing.io, "a/bare/objects");
+    try tmp.dir.createDirPath(testing.io, "a/bare/refs");
+    const bare = try path.join(arena, &.{ root, "a", "bare" });
+    const below = try path.join(arena, &.{ bare, "x", "y" });
+    try testing.expectEqualStrings(try path.join(arena, &.{ root, "a" }), (try checkoutOf(arena, testing.io, below)).?);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a/bare/HEAD", .data = "ref: refs/heads/main\n" });
+    try testing.expectEqualStrings(bare, (try checkoutOf(arena, testing.io, below)).?);
 }
 
 test "the key of a lane is not below the lane" {

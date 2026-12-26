@@ -127,9 +127,11 @@ const Options = struct {
 /// `args` start after `jig lane`.
 fn parse(arena: Allocator, args: []const []const u8) (Allocator.Error || error{Usage})!Command {
     if (args.len == 0) return error.Usage;
-    if (args.len <= 2) for ([_][]const u8{ "help", "--help", "-h" }) |name| {
+    if (args.len <= 2) for ([_][]const u8{ "--help", "-h" }) |name| {
         if (std.mem.eql(u8, args[args.len - 1], name)) return .help;
     };
+    // A lane can have this name, so it is no option of a command.
+    if (args.len == 1 and std.mem.eql(u8, args[0], "help")) return .help;
     const options: Options = try .parse(arena, args[1..]);
     const names = options.names.items;
     if (std.mem.eql(u8, args[0], "run")) {
@@ -229,7 +231,9 @@ test "commands are parsed" {
     try testing.expect((try parse(arena, &.{ "remove", "n", "--force" })).remove.force);
     try testing.expect(!(try parse(arena, &.{ "remove", "n" })).remove.force);
     try testing.expectEqualStrings("k", (try parse(arena, &.{ "reveal", "--key", "k" })).reveal);
-    for ([_][]const []const u8{ &.{"--help"}, &.{ "run", "--help" } }) |args| try testing.expectEqual(.help, std.meta.activeTag(try parse(arena, args)));
+    try testing.expectEqualStrings("help", (try parse(arena, &.{ "remove", "help" })).remove.name);
+    try testing.expect((try parse(arena, &.{ "remove", "help", "--force" })).remove.force);
+    for ([_][]const []const u8{ &.{"help"}, &.{"--help"}, &.{ "run", "--help" }, &.{ "remove", "-h" } }) |args| try testing.expectEqual(.help, std.meta.activeTag(try parse(arena, args)));
 }
 
 test "anything else is an error" {
