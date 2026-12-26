@@ -26,6 +26,12 @@ pub const NonZigOptions = struct {
     /// Path of the list from the build root. Null reads `non_zig_allow.zon` if it exists.
     allow_file: ?[]const u8 = null,
     allow_stale: bool = false,
+    /// How many `legacy_remove` entries there have to be. Null takes the number
+    /// from the list, which is where it usually belongs.
+    max_legacy_remove: ?usize = null,
+    /// Path of the list of the base branch from the build root, for CI. The
+    /// step fails when `max_legacy_remove` is higher than there.
+    base_list: ?[]const u8 = null,
 };
 
 /// Adds a `check-non-zig` step to a project that depends on jig. It fails for
@@ -45,6 +51,8 @@ fn addNonZigStep(b: *std.Build, cli: *std.Build.Step.Compile, options: NonZigOpt
     for (options.excluded) |dir| run.addArgs(&.{ "--exclude", dir });
     if (options.allow_file) |path| run.addArgs(&.{ "--allow-file", path });
     if (options.allow_stale) run.addArg("--allow-stale");
+    if (options.max_legacy_remove) |max| run.addArgs(&.{ "--max-legacy-remove", b.fmt("{d}", .{max}) });
+    if (options.base_list) |path| run.addArgs(&.{ "--base-list", path });
     b.step(options.step_name, "Check that every file of another language is listed with a reason").dependOn(&run.step);
     return run;
 }
@@ -114,6 +122,13 @@ pub fn build(b: *std.Build) void {
         "--exempt", "src/wrap/placement_check.zig",
         "--exempt", "src/wrap/run.zig",
         "--exempt", "src/wrap/signals.zig",
+        "--exempt", "src/lane/cli.zig",
+        "--exempt", "src/lane/git.zig",
+        "--exempt", "src/lane/manage.zig",
+        "--exempt", "src/lane/place.zig",
+        "--exempt", "src/lane/run.zig",
+        "--exempt", "src/lane/shim.zig",
+        "--exempt", "src/lane/stage.zig",
     });
     // `jig wrap` takes the place of `zig`, so it has no options of its own.
     run_static_check.addArgs(&.{
@@ -212,6 +227,35 @@ pub fn build(b: *std.Build) void {
     wrap_test_step.dependOn(&run_jig_cli_tests.step);
     wrap_test_step.dependOn(&run_wrap_tests.step);
 
+    // These run the built `jig lane` around a program made for them.
+    const lane_probe = b.addExecutable(.{
+        .name = "lane-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/lane/probe_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const lane_paths = b.addOptions();
+    lane_paths.addOptionPath("jig", jig.getEmittedBin());
+    lane_paths.addOptionPath("probe", lane_probe.getEmittedBin());
+    lane_paths.addOption([]const u8, "zig", b.graph.zig_exe);
+    const lane_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/lane/e2e_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "jig", .module = mod }},
+        }),
+    });
+    lane_tests.root_module.addOptions("paths", lane_paths);
+    const run_lane_tests = b.addRunArtifact(lane_tests);
+    run_lane_tests.setCwd(b.path("."));
+    // They make directories next to the checkout, which are gone at the end.
+    run_lane_tests.has_side_effects = true;
+    const lane_test_step = b.step("test-lane", "Run only the tests of `jig lane` in real git repositories");
+    lane_test_step.dependOn(&run_lane_tests.step);
+
     const prove_hints = b.addRunArtifact(jig);
     prove_hints.addArgs(&.{ "wrap", "--prove" });
     prove_hints.setEnvironmentVariable("JIG_REAL_ZIG", b.graph.zig_exe);
@@ -250,6 +294,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_non_zig_cli_tests.step);
     test_step.dependOn(&run_non_zig.step);
     test_step.dependOn(wrap_test_step);
+    test_step.dependOn(lane_test_step);
 
     // The example is a package of its own, as a project with a contract would be.
     const prove_placement = std.Build.Step.Run.create(b, "prove the example contract");
@@ -324,6 +369,7 @@ pub fn build(b: *std.Build) void {
     portable_test_step.dependOn(&run_cli_tests.step);
     portable_test_step.dependOn(&run_jig_cli_tests.step);
     portable_test_step.dependOn(&run_non_zig_cli_tests.step);
+    portable_test_step.dependOn(lane_test_step);
 
     // A package of its own, which uses jig the way a dependent project does.
     const consumer_smoke = std.Build.Step.Run.create(b, "build the example consumer");

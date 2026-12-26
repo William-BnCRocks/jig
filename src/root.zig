@@ -31,6 +31,9 @@ pub const non_zig = @import("non_zig/root.zig");
 /// Runs the real `zig`, and says next to its errors what to write instead.
 pub const wrap = @import("wrap/root.zig");
 
+/// Runs a command in a workspace of its own, and leaves a receipt.
+pub const lane = @import("lane/root.zig");
+
 /// Builds without network or stray writes, and dependency audits.
 pub const sandbox = @import("sandbox/root.zig");
 
@@ -45,5 +48,6 @@ test {
     _ = placement;
     _ = sandbox;
     _ = wrap;
+    _ = lane;
     _ = non_zig;
 }

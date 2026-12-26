@@ -19,6 +19,11 @@ const usage =
     \\
     \\  --allow-file PATH  the list, as a path from DIR (default: non_zig_allow.zon)
     \\  --allow-stale      do not fail for listed files that are gone
+    \\  --max-legacy-remove N
+    \\                     fail unless exactly N entries are legacy_remove, instead of
+    \\                     the max_legacy_remove of the list
+    \\  --base-list PATH   the list of the base branch, as a path from DIR; fail when
+    \\                     its max_legacy_remove is lower, or there is none any more
     \\  --ext .EXT         ban this extension; the first one replaces the default list
     \\  --exclude DIR      also leave out directories of this name, or at this path
     \\  --summary          count the listed files by category
@@ -29,6 +34,7 @@ const usage =
 const Arguments = struct {
     dir: []const u8 = ".",
     allow_file: ?[]const u8 = null,
+    base_list: ?[]const u8 = null,
     is_help: bool = false,
     has_summary: bool = false,
     options: rules.Options = .{},
@@ -50,6 +56,11 @@ const Arguments = struct {
                 arguments.options.allow_stale = true;
             } else if (std.mem.eql(u8, arg, "--allow-file")) {
                 arguments.allow_file = try value(args, &index);
+            } else if (std.mem.eql(u8, arg, "--base-list")) {
+                arguments.base_list = try value(args, &index);
+            } else if (std.mem.eql(u8, arg, "--max-legacy-remove")) {
+                const number = try value(args, &index);
+                arguments.options.max_legacy_remove = std.fmt.parseInt(usize, number, 10) catch return error.Usage;
             } else if (std.mem.eql(u8, arg, "--ext")) {
                 const extension = try value(args, &index);
                 if (extension.len < 2 or extension[0] != '.') return error.Usage;
@@ -103,7 +114,9 @@ fn run(gpa: Allocator, io: Io, arena: Allocator, arguments: *const Arguments, ou
     }
     var root = try Io.Dir.cwd().openDir(io, arguments.dir, .{});
     defer root.close(io);
-    const report = try non_zig.repo.checkRepo(gpa, io, arena, root, arguments.allow_file, arguments.options, log);
+    var options = arguments.options;
+    if (arguments.base_list) |path| options.base_max_legacy_remove = try non_zig.repo.readBaseMax(gpa, io, arena, root, path, log);
+    const report = try non_zig.repo.checkRepo(gpa, io, arena, root, arguments.allow_file, options, log);
     for (report.problems) |problem| try problem.write(out);
     try out.print("non-zig: {d} files, {d} non-Zig files, {d} problems\n", .{ report.summary.files, report.summary.non_zig, report.problems.len });
     if (arguments.has_summary) try report.summary.write(out);
@@ -126,8 +139,11 @@ test "options are parsed, and anything else is an error" {
     try testing.expectEqualDeep(@as([]const []const u8, &.{ ".lua", ".rb" }), full.options.extensions);
     try testing.expectEqualDeep(@as([]const []const u8, &(rules.default_excluded ++ .{"web/vendor"})), full.options.excluded);
     try testing.expect(full.options.allow_stale and full.has_summary);
+    const ratchet = try Arguments.parse(arena, &.{ "--max-legacy-remove", "7", "--base-list", "base.zon" });
+    try testing.expectEqual(7, ratchet.options.max_legacy_remove);
+    try testing.expectEqualStrings("base.zon", ratchet.base_list.?);
 
-    for ([_][]const []const u8{ &.{"--ext"}, &.{ "--ext", "js" }, &.{ "--ext", "." }, &.{"--exclude"}, &.{"--allow-file"}, &.{"--strict"}, &.{ "a", "b" } }) |args| {
+    for ([_][]const []const u8{ &.{"--ext"}, &.{ "--ext", "js" }, &.{ "--ext", "." }, &.{"--exclude"}, &.{"--allow-file"}, &.{"--strict"}, &.{ "a", "b" }, &.{"--base-list"}, &.{ "--max-legacy-remove", "-1" }, &.{ "--max-legacy-remove", "x" } }) |args| {
         try testing.expectError(error.Usage, Arguments.parse(arena, args));
     }
 }
@@ -149,4 +165,35 @@ test "the exit code and the output tell whether the repo passes" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.py", .data = "" });
     try testing.expectEqual(1, try run(testing.allocator, testing.io, arena, &arguments, &out.writer, &out.writer));
     try testing.expectStringStartsWith(out.written(), "a.py: not Zig, and not listed;");
+}
+
+test "one legacy file more or less fails, and so does a number above the base branch" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var out: Io.Writer.Allocating = .init(arena);
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    for ([_][]const u8{ "a.py", "b.py" }) |path| try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "" });
+
+    const Step = struct { max: usize, base: usize, code: u8, says: []const u8 };
+    for ([_]Step{
+        .{ .max = 2, .base = 2, .code = 0, .says = "0 problems" },
+        .{ .max = 1, .base = 2, .code = 1, .says = "2 legacy_remove entries, but max_legacy_remove is 1;" },
+        .{ .max = 3, .base = 3, .code = 1, .says = "lower max_legacy_remove to 2" },
+        .{ .max = 2, .base = 1, .code = 1, .says = "max_legacy_remove is 2, but 1 in the base list" },
+    }) |step| {
+        out.clearRetainingCapacity();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = rules.allow_file, .data = try arena.print(
+            \\.{{ .max_legacy_remove = {d}, .entries = .{{
+            \\    .{{ .path = "a.py", .category = .legacy_remove, .reason = "x" }},
+            \\    .{{ .path = "b.py", .category = .legacy_remove, .reason = "x" }},
+            \\}} }}
+        , .{step.max}) });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "base.zon", .data = try arena.print(".{{ .max_legacy_remove = {d} }}", .{step.base}) });
+        const arguments = try Arguments.parse(arena, &.{ dir, "--base-list", "base.zon" });
+        try testing.expectEqual(step.code, try run(testing.allocator, testing.io, arena, &arguments, &out.writer, &out.writer));
+        try testing.expect(std.mem.find(u8, out.written(), step.says) != null);
+    }
 }

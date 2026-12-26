@@ -12,7 +12,7 @@ pub const MAX_FILES: usize = 256 * 1024;
 /// Extensions of files that another language, a browser or a shell runs.
 /// Compared without regard to case.
 pub const default_extensions = [_][]const u8{
-    ".py", ".js", ".mjs", ".cjs", ".ts", ".html", ".htm", ".css", ".sh", ".bat", ".ps1",
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".html", ".htm", ".css", ".sh", ".bat", ".ps1", ".pl", ".rb",
 };
 
 /// Tool state and fetched packages.
@@ -47,7 +47,12 @@ pub const Entry = struct {
 };
 
 /// The contents of `non_zig_allow.zon`.
-pub const List = struct { entries: []const Entry = &.{} };
+pub const List = struct {
+    entries: []const Entry = &.{},
+    /// Exactly how many `legacy_remove` entries there are, so that every entry
+    /// that goes lowers it, and none comes back.
+    max_legacy_remove: ?usize = null,
+};
 
 pub const Options = struct {
     /// Replaces the default list. Each one starts with a dot.
@@ -56,13 +61,32 @@ pub const Options = struct {
     excluded: []const []const u8 = &default_excluded,
     /// Count entries whose file is gone instead of failing.
     allow_stale: bool = false,
+    /// How many `legacy_remove` entries there have to be, see `List`.
+    max_legacy_remove: ?usize = null,
+    /// The same number on the branch that a change goes to. It must not rise.
+    base_max_legacy_remove: ?usize = null,
 };
 
 pub const Problem = struct {
     kind: Kind,
     path: []const u8,
+    /// What there is, for the kinds about `max_legacy_remove`.
+    count: usize = 0,
+    /// What there may be, for the same kinds.
+    limit: usize = 0,
 
-    pub const Kind = enum { unlisted, stale, duplicate, missing_reason };
+    pub const Kind = enum {
+        unlisted,
+        stale,
+        duplicate,
+        missing_reason,
+        legacy_above_max,
+        legacy_below_max,
+        /// The number is higher than in the base list.
+        max_raised,
+        /// The base list has a number, and this one has none.
+        max_dropped,
+    };
 
     pub fn write(self: Problem, out: *Writer) Writer.Error!void {
         try out.print("{s}: ", .{self.path});
@@ -71,6 +95,22 @@ pub const Problem = struct {
             .stale => "listed in " ++ allow_file ++ ", but there is no such file; remove the entry\n",
             .duplicate => "listed more than once in " ++ allow_file ++ "; keep one entry\n",
             .missing_reason => "listed in " ++ allow_file ++ " without a reason\n",
+            .legacy_above_max => return out.print(
+                "{d} legacy_remove entries, but max_legacy_remove is {d}; port the new files instead of listing them\n",
+                .{ self.count, self.limit },
+            ),
+            .legacy_below_max => return out.print(
+                "{d} legacy_remove entries, but max_legacy_remove is {d}; lower max_legacy_remove to {d}\n",
+                .{ self.count, self.limit, self.count },
+            ),
+            .max_raised => return out.print(
+                "max_legacy_remove is {d}, but {d} in the base list; it can only go down\n",
+                .{ self.count, self.limit },
+            ),
+            .max_dropped => return out.print(
+                "max_legacy_remove is gone, but {d} in the base list; put it back\n",
+                .{self.limit},
+            ),
         });
     }
 };
@@ -83,12 +123,16 @@ pub const Summary = struct {
     stale: usize = 0,
     /// Entries whose file exists, each path once.
     by_category: std.enums.EnumArray(Category, usize) = .initFill(0),
+    /// Entries of `legacy_remove` whether their file exists or not, each path once.
+    legacy_listed: usize = 0,
+    max_legacy_remove: ?usize = null,
 
     pub fn write(self: *const Summary, out: *Writer) Writer.Error!void {
         for (std.enums.values(Category)) |category| {
             try out.print("  {t}: {d}\n", .{ category, self.by_category.get(category) });
         }
         if (self.stale > 0) try out.print("  stale: {d}\n", .{self.stale});
+        if (self.max_legacy_remove) |max| try out.print("  max_legacy_remove: {d}\n", .{max});
     }
 };
 
@@ -107,7 +151,8 @@ pub const Report = struct {
 pub fn check(arena: Allocator, files: []const []const u8, entries: []const Entry, options: Options) (Allocator.Error || error{TooManyFiles})!Report {
     if (files.len > MAX_FILES or entries.len > MAX_FILES) return error.TooManyFiles;
     var problems: std.ArrayList(Problem) = .empty;
-    var summary: Summary = .{ .files = files.len };
+    const max = options.max_legacy_remove;
+    var summary: Summary = .{ .files = files.len, .max_legacy_remove = max };
 
     var present: std.StringHashMapUnmanaged(void) = .empty;
     for (files) |path| try present.put(arena, path, {});
@@ -121,6 +166,8 @@ pub fn check(arena: Allocator, files: []const []const u8, entries: []const Entry
             if (seen.value_ptr.* == 2) try problems.append(arena, .{ .kind = .duplicate, .path = entry.path });
             continue;
         }
+        // An entry whose file is gone still holds a place that a new one can take.
+        if (entry.kind() == .legacy_remove) summary.legacy_listed += 1;
         if (present.contains(entry.path)) {
             summary.by_category.getPtr(entry.kind()).* += 1;
         } else {
@@ -134,8 +181,27 @@ pub fn check(arena: Allocator, files: []const []const u8, entries: []const Entry
         summary.non_zig += 1;
         if (!listed.contains(path)) try problems.append(arena, .{ .kind = .unlisted, .path = path });
     }
+    try checkMax(arena, &problems, summary.legacy_listed, max, options.base_max_legacy_remove);
     std.mem.sort(Problem, problems.items, {}, lessThan);
     return .{ .problems = problems.items, .summary = summary };
+}
+
+/// The number must be exact. With room left, a new file could take the place of
+/// one that was ported.
+fn checkMax(arena: Allocator, problems: *std.ArrayList(Problem), count: usize, max: ?usize, base: ?usize) Allocator.Error!void {
+    if (max) |limit| if (count != limit) try problems.append(arena, .{
+        .kind = if (count > limit) .legacy_above_max else .legacy_below_max,
+        .path = allow_file,
+        .count = count,
+        .limit = limit,
+    });
+    const base_max = base orelse return;
+    if (max == null or max.? > base_max) try problems.append(arena, .{
+        .kind = if (max == null) .max_dropped else .max_raised,
+        .path = allow_file,
+        .count = max orelse 0,
+        .limit = base_max,
+    });
 }
 
 fn lessThan(_: void, a: Problem, b: Problem) bool {
@@ -187,7 +253,7 @@ test "a clean tree passes" {
 }
 
 test "every unlisted file with a banned extension fails" {
-    for ([_][]const u8{ "tools/a.py", "web/a.mjs", "a.js", "a.cjs", "a.d.ts", "a.html", "a.htm", "a.css", "a.sh", "a.bat", "a.PS1", "x/.js" }) |path| {
+    for ([_][]const u8{ "tools/a.py", "web/a.mjs", "a.js", "a.cjs", "a.d.ts", "a.html", "a.htm", "a.css", "a.sh", "a.bat", "a.PS1", "a.pl", "Rakefile.rb", "x/.js" }) |path| {
         const summary = try (Case{ .files = &.{ "build.zig", path }, .problems = &.{.{ .kind = .unlisted, .path = path }} }).run();
         try testing.expectEqual(1, summary.non_zig);
     }
@@ -268,6 +334,73 @@ test "entries are counted by category" {
     , out.written());
 }
 
+test "the number of legacy_remove entries has to be the one that is allowed" {
+    const files = [_][]const u8{ "a.py", "b.py", "c.js" };
+    const entries = [_]Entry{
+        .{ .path = "a.py", .category = .legacy_remove, .reason = "x" },
+        .{ .path = "b.py", .category = .legacy_remove, .reason = "x" },
+        .{ .path = "c.js", .reason = "x" },
+    };
+    _ = try (Case{ .files = &files, .entries = &entries }).run();
+    const exact = try (Case{ .files = &files, .entries = &entries, .options = .{ .max_legacy_remove = 2 } }).run();
+    try testing.expectEqual(2, exact.legacy_listed);
+    _ = try (Case{
+        .files = &files,
+        .entries = &entries,
+        .options = .{ .max_legacy_remove = 1 },
+        .problems = &.{.{ .kind = .legacy_above_max, .path = allow_file, .count = 2, .limit = 1 }},
+    }).run();
+    _ = try (Case{
+        .files = &files,
+        .entries = &entries,
+        .options = .{ .max_legacy_remove = 3 },
+        .problems = &.{.{ .kind = .legacy_below_max, .path = allow_file, .count = 2, .limit = 3 }},
+    }).run();
+    _ = try (Case{ .files = &.{"a.zig"}, .options = .{ .max_legacy_remove = 0 } }).run();
+}
+
+test "an entry whose file is gone counts too, also when it is allowed" {
+    const entries = [_]Entry{
+        .{ .path = "a.py", .category = .legacy_remove, .reason = "x" },
+        .{ .path = "gone.py", .category = .legacy_remove, .reason = "x" },
+    };
+    const summary = try (Case{ .files = &.{"a.py"}, .entries = &entries, .options = .{ .allow_stale = true, .max_legacy_remove = 2 } }).run();
+    try testing.expectEqual(2, summary.legacy_listed);
+    try testing.expectEqual(1, summary.by_category.get(.legacy_remove));
+    _ = try (Case{
+        .files = &.{"a.py"},
+        .entries = &entries,
+        .options = .{ .allow_stale = true, .max_legacy_remove = 1 },
+        .problems = &.{.{ .kind = .legacy_above_max, .path = allow_file, .count = 2, .limit = 1 }},
+    }).run();
+}
+
+test "the allowed number is never higher than on the base branch" {
+    const entries = [_]Entry{.{ .path = "a.py", .category = .legacy_remove, .reason = "x" }};
+    for ([_]?usize{ null, 1, 2 }) |base| {
+        _ = try (Case{ .files = &.{"a.py"}, .entries = &entries, .options = .{ .max_legacy_remove = 1, .base_max_legacy_remove = base } }).run();
+    }
+    _ = try (Case{
+        .files = &.{"a.py"},
+        .entries = &entries,
+        .options = .{ .max_legacy_remove = 1, .base_max_legacy_remove = 0 },
+        .problems = &.{.{ .kind = .max_raised, .path = allow_file, .count = 1, .limit = 0 }},
+    }).run();
+    _ = try (Case{
+        .files = &.{"a.py"},
+        .entries = &entries,
+        .options = .{ .base_max_legacy_remove = 1 },
+        .problems = &.{.{ .kind = .max_dropped, .path = allow_file, .limit = 1 }},
+    }).run();
+}
+
+test "a number that is too high names the one to write" {
+    var buffer: [256]u8 = undefined;
+    var out: Writer = .fixed(&buffer);
+    try (Problem{ .kind = .legacy_below_max, .path = allow_file, .count = 4, .limit = 7 }).write(&out);
+    try testing.expectStringEndsWith(out.buffered(), "; lower max_legacy_remove to 4\n");
+}
+
 test "the extensions can be replaced" {
     _ = try (Case{
         .files = &.{ "a.js", "b.lua" },
@@ -291,6 +424,10 @@ test "a problem names the file and what to do" {
         out.clearRetainingCapacity();
         try (Problem{ .kind = kind, .path = "x/a.py" }).write(&out.writer);
         try testing.expectStringStartsWith(out.written(), "x/a.py: ");
-        try testing.expect(std.mem.find(u8, out.written(), allow_file) != null);
+        const about = switch (kind) {
+            .unlisted, .stale, .duplicate, .missing_reason => allow_file,
+            .legacy_above_max, .legacy_below_max, .max_raised, .max_dropped => "max_legacy_remove",
+        };
+        try testing.expect(std.mem.find(u8, out.written(), about) != null);
     }
 }

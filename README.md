@@ -12,6 +12,7 @@ on Zig projects. Needs Zig 0.17.1 or newer and nothing else.
 | `placement` | keeps code where the project wants it, from one contract file |
 | `zbox` | builds without network or stray writes, and audits dependencies |
 | `jig wrap` | runs `zig`, and says next to its errors what to write instead |
+| `jig lane` | runs a command in a workspace of its own, and leaves a receipt |
 | `non-zig` | fails for files of other languages that the repo does not list with a reason |
 
 A tool never reports a pass that it cannot vouch for. When in doubt it runs the
@@ -37,7 +38,7 @@ All tools need Zig `0.17.1` or newer.
 
 | Tool | Linux | macOS | Windows |
 |---|---|---|---|
-| `affected-tests`, `static-check`, `placement`, `non-zig`, `jig wrap` | yes | yes | yes |
+| `affected-tests`, `static-check`, `placement`, `non-zig`, `jig wrap`, `jig lane` | yes | yes | yes |
 | `ztest` | yes | yes | no |
 | `zloop` | yes | without resident checks | no |
 | `zbox build` | needs `bwrap` | no, exits `125` | no |
@@ -318,6 +319,86 @@ Stderr of a watched command passes through a pipe. When it goes to the same file
 as stdout, lines of the two can change places. `zloop` and `zbox` pass over the
 stand-in and need the real `zig` in `PATH`.
 
+## jig lane
+
+Runs one command in a workspace of its own, with its own temp directory and `PATH`,
+and leaves a receipt. For work that must not touch the checkout, and for commands
+that should see only some files.
+
+- `jig lane run [--profile P] [--config F] [--root DIR] [--name N] [workspace] -- <cmd...>`
+- `jig lane list` - name, state, mode, profile and workspace of each lane
+- `jig lane remove <name> [--force]` - refuses while the lane runs, and without
+  `--force` when changes, or commits that no other branch, tag or remote has, would
+  be lost. Files that git ignores do not count, because most are build output
+- `jig lane reveal --key <file>` - print which staged file is which
+
+| Mode | Option | Workspace |
+|---|---|---|
+| `.git_worktree` | `--base REF` | a new worktree on the branch `lane/<name>`, from `HEAD` or `REF` |
+| `.in_place` | `--in-place DIR` | a directory that exists, for a caller with a sandbox of its own |
+| `.staged_files` | `--stage FILE...`, `--pair A B...` | copies of these files, in a directory that no git repository holds |
+
+Profiles come from the closest `jig.zon` in or above the working directory, up to
+the top of the repo. Without one, `jig lane run -- <cmd...>` makes a worktree:
+
+```zig
+.{
+    .lane = .{
+        .default = "work",
+        .profiles = .{
+            .{
+                .name = "work",
+                .mode = .git_worktree,
+                .base = "origin/main",
+                .env = .{.{ .name = "CI", .value = "1" }},
+                .unset = .{"DISPLAY"},
+                .shims = .{
+                    .{ .name = "zig", .action = .wrap_zig },
+                    .{ .name = "npm", .action = .{ .deny = .{ .message = "use zig build" } } },
+                    .{ .name = "cc", .action = .{ .exec = .{ .argv = .{ "zig", "cc" } } } },
+                },
+                .before = .{.{ .argv = .{ "zig", "build", "--fetch" } }},
+                .after = .{.{ .argv = .{ "git", "status", "--short" } }},
+            },
+            .{
+                .name = "blind",
+                .mode = .staged_files,
+                .neutral_names = true,
+                .shuffle_pairs = true,
+            },
+        },
+    },
+}
+```
+
+- **Directories.** Lanes are kept in `.jig-lanes/<repo>` next to the main checkout,
+  or in `.root` or `--root`, and never inside of a git repository. `TMPDIR`, `TEMP`
+  and `TMP` name a directory in the lane. That is next to the workspace, except with
+  `.in_place`, where the two can be on different file systems.
+- **Shims** come first in `PATH`. `.wrap_zig` is [`jig wrap`](#jig-wrap), `.deny`
+  prints its message and exits `126`, and `.exec` runs another program with the
+  arguments added. Each is a copy of `jig`, so they work on Windows too. A program
+  that is started by its full path is not caught.
+- **Hooks** are a program and its arguments, never a line for a shell. They run in
+  the workspace. When one in `.before` fails, the command does not start. Those in
+  `.after` always run. Their output goes to stderr.
+- **Exit code** is the one of the command. `125` means that the lane could not be
+  made or that a hook failed.
+- **Staged files** keep their path below the working directory. With
+  `.neutral_names`, they are called `file-01.zig` and `pair-01/A.zig`, and with
+  `.shuffle_pairs`, the system's random numbers decide which file of a pair is A.
+  All have the same date. Links are refused, also as a directory in the path. The
+  key that tells them apart is outside of the lane, in `.keys` of the lanes
+  directory. It has a digest of each, by which `remove` notices a changed file.
+
+`receipt.json` in the lane has the profile, the base and head commit, whether
+there were changes left, how the command and each hook ended, and how often each
+shim was started. Of variables it has the names, and of commands the program and
+the number of arguments, never a value or an argument.
+
+A lane keeps things apart, and is no sandbox: the command has your permissions, and
+could look for the key. Git 2.31 or newer is needed.
+
 ## non-zig
 
 Keeps a repo in Zig. A file of another language fails the check unless
@@ -325,6 +406,7 @@ Keeps a repo in Zig. A file of another language fails the check unless
 
 ```zig
 .{
+    .max_legacy_remove = 1,
     .entries = .{
         .{ .path = "web/loader.js", .reason = "a browser starts WebAssembly only from JavaScript" },
         .{ .path = "tools/bake.py", .category = .legacy_remove, .reason = "waits for the port" },
@@ -337,12 +419,27 @@ Keeps a repo in Zig. A file of another language fails the check unless
   path listed twice, or an empty reason
 - `--summary` - count the listed files by category, to watch `legacy_remove` fall
 - `--ext .EXT`, repeatable - ban these extensions instead of `.py`, `.js`, `.mjs`,
-  `.cjs`, `.ts`, `.html`, `.htm`, `.css`, `.sh`, `.bat` and `.ps1`
+  `.cjs`, `.ts`, `.html`, `.htm`, `.css`, `.sh`, `.bat`, `.ps1`, `.pl` and `.rb`
 - `--exclude DIR`, repeatable - leave out directories of this name, or at this path
   when it contains a `/`; `.git`, `.zig-cache`, `zig-out`, `zig-pkg`, `.jig-cache`
   and `.loop` always are
 - `--allow-file PATH`, `--allow-stale` - another list, and no failure for listed
   files that are gone
+
+With `.max_legacy_remove = N` next to `.entries`, the check also fails unless
+exactly `N` entries are `legacy_remove`. One more is a new file that should be
+Zig. One less asks for the lower number, so that nothing takes the free place.
+Listed files that are gone count too, with `--allow-stale` as well.
+
+- `--base-list PATH` - the list of the branch that a change goes to; exit `1` when
+  the number is higher than there, or gone. In CI:
+
+      git show origin/main:non_zig_allow.zon > base.zon
+      non-zig --base-list base.zon
+
+- `--max-legacy-remove N` - use this number instead of the one in the list
+
+`NonZigOptions` has both as `base_list` and `max_legacy_remove`.
 
 A category is `platform_shim`, `legacy_remove`, `embedded_shim` or `fixture`.
 Without one, an entry with `.embeds` counts as `embedded_shim` and any other as
@@ -367,6 +464,7 @@ As a library it is `jig.non_zig.check.check` for lists of paths, and
 - `zig build test-portable` - only the unit tests that do not need Linux
 - `zig build test-consumer` - build the example project that depends on jig
 - `zig build test-wrap` - only the tests of `jig wrap` around the real compiler
+- `zig build test-lane` - only the tests of `jig lane` in real git repositories
 - `zig build check-non-zig` - hold jig to Zig
 - `zig build prove-hints` - prove every built-in hint with the real compiler
 - `zig build check-static` - hold jig to its own static checks

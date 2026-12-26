@@ -41,12 +41,15 @@ Please keep the details private until a fix is out.
 - **`jig wrap` subprocesses.** Starting a program other than the `zig` that
   `JIG_REAL_ZIG` or `PATH` selects, changing its arguments, or reporting success
   for a command that failed.
+- **`jig lane` files.** A receipt that holds the value of a variable or an argument
+  of a command, a staged link, a key below the lane, or `jig lane remove` deleting
+  something that is not part of the lane.
 
 ## Out of scope
 
 - The limits that the README and the source files of the scanners document. The
   scanners read syntax only. They support a review and do not replace it.
 - Vulnerabilities in the kernel, `bwrap` or Zig itself. Report those upstream.
-- Plain `zig build`, `ztest`, `affected-tests`, `zloop` and `jig wrap` on code you
+- Plain `zig build`, `ztest`, `affected-tests`, `zloop`, `jig wrap` and `jig lane` on code you
   do not trust. They run it with your permissions. Only `zbox build` confines it.
 - Attackers who already control your account, your `PATH` or your environment.

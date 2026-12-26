@@ -16,12 +16,27 @@ pub fn readList(gpa: Allocator, io: Io, arena: Allocator, dir: Io.Dir, path: []c
         try log.print("non-zig: cannot read {s}\n", .{path});
         return err;
     };
+    return parseList(gpa, arena, source, path, false, log);
+}
+
+/// Reads `max_legacy_remove` from the list of another branch, which can have
+/// fields that this version does not know.
+pub fn readBaseMax(gpa: Allocator, io: Io, arena: Allocator, dir: Io.Dir, path: []const u8, log: *Io.Writer) !?usize {
+    const source = dir.readFileAllocOptions(io, path, arena, .limited(MAX_LIST_BYTES), .of(u8), 0) catch |err| {
+        try log.print("non-zig: cannot read the base list {s}\n", .{path});
+        return err;
+    };
+    return (try parseList(gpa, arena, source, path, true, log)).max_legacy_remove;
+}
+
+fn parseList(gpa: Allocator, arena: Allocator, source: [:0]const u8, path: []const u8, is_lenient: bool, log: *Io.Writer) !rules.List {
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     return std.zon.parse.fromSlice(rules.List, .{
         .gpa = gpa,
         .arena = arena,
         .source = source,
         .diagnostics = &diagnostics,
+        .ignore_unknown_fields = is_lenient,
     }) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.ParseZon => {
@@ -60,10 +75,13 @@ fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
 }
 
 /// Checks the repo in `root` against `allow_path` in it, or against
-/// `non_zig_allow.zon` when that is null and the file exists.
+/// `non_zig_allow.zon` when that is null and the file exists. A number in
+/// `options.max_legacy_remove` counts instead of the one in the list.
 pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, root: Io.Dir, allow_path: ?[]const u8, options: rules.Options, log: *Io.Writer) !rules.Report {
     const list = try readList(gpa, io, arena, root, allow_path orelse rules.allow_file, allow_path == null, log);
-    return rules.check(arena, try collectFiles(io, arena, root, options.excluded), list.entries, options);
+    var effective = options;
+    if (effective.max_legacy_remove == null) effective.max_legacy_remove = list.max_legacy_remove;
+    return rules.check(arena, try collectFiles(io, arena, root, options.excluded), list.entries, effective);
 }
 
 const testing = std.testing;
@@ -86,6 +104,10 @@ const Fixture = struct {
     fn write(self: *Fixture, path: []const u8, data: []const u8) !void {
         if (std.fs.path.dirnamePosix(path)) |dir| try self.tmp.dir.createDirPath(testing.io, dir);
         try self.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
+    }
+
+    fn baseMax(self: *Fixture) !?usize {
+        return readBaseMax(testing.allocator, testing.io, self.arena.allocator(), self.tmp.dir, "base.zon", &self.log.writer);
     }
 
     fn check(self: *Fixture, allow_path: ?[]const u8, options: rules.Options) !rules.Report {
@@ -152,4 +174,30 @@ test "a list that is broken, or named and missing, is an error" {
         try testing.expectError(error.InvalidZon, fixture.check(null, .{}));
         try testing.expectStringStartsWith(fixture.log.written(), rules.allow_file);
     }
+}
+
+test "the number in the list is held to, and to the list of the base branch" {
+    var fixture: Fixture = .init();
+    defer fixture.deinit();
+    const entries = ".entries = .{.{ .path = \"a.py\", .category = .legacy_remove, .reason = \"x\" }}";
+    try fixture.write("a.py", "");
+    try fixture.write(rules.allow_file, ".{ .max_legacy_remove = 1, " ++ entries ++ " }");
+    try testing.expect((try fixture.check(null, .{})).passed());
+    try testing.expectEqual(.legacy_above_max, (try fixture.check(null, .{ .max_legacy_remove = 0 })).problems[0].kind);
+    try fixture.write(rules.allow_file, ".{ .max_legacy_remove = 2, " ++ entries ++ " }");
+    try testing.expectEqual(.legacy_below_max, (try fixture.check(null, .{})).problems[0].kind);
+
+    const Base = struct { ?usize, []const u8 };
+    for ([_]Base{
+        .{ 3, ".{ .max_legacy_remove = 3, .entries = .{}, .later = .{ 1, 2 } }" },
+        .{ null, ".{ .entries = .{} }" },
+        .{ null, ".{}" },
+    }) |base| {
+        try fixture.write("base.zon", base[1]);
+        try testing.expectEqual(base[0], try fixture.baseMax());
+    }
+    try fixture.write("base.zon", ".{ .max_legacy_remove = ");
+    try testing.expectError(error.InvalidZon, fixture.baseMax());
+    try fixture.tmp.dir.deleteFile(testing.io, "base.zon");
+    try testing.expectError(error.FileNotFound, fixture.baseMax());
 }
