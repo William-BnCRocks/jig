@@ -380,7 +380,7 @@ the top of the repo. Without one, `jig lane run -- <cmd...>` makes a worktree:
   that is started by its full path is not caught.
 - **Hooks** are a program and its arguments, never a line for a shell. They run in
   the workspace. When one in `.before` fails, the command does not start. Those in
-  `.after` always run. Their output goes to stderr, except on Windows.
+  `.after` always run. Their output goes to stderr.
 - **Exit code** is the one of the command. `125` means that the lane could not be
   made or that a hook failed.
 - **Staged files** keep their path below the working directory. With

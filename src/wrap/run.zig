@@ -168,8 +168,8 @@ pub fn loadConfig(gpa: Allocator, arena: Allocator, io: Io, path: []const u8, lo
     return config;
 }
 
-/// Passes on stderr while `zig` runs, and keeps a copy.
-const Relay = struct {
+/// Passes on the output of a command while it runs, and keeps a copy.
+pub const Relay = struct {
     gpa: Allocator,
     from: Io.File,
     to: Io.File,
@@ -184,12 +184,12 @@ const Relay = struct {
         std.debug.assert(self.captured.items.len <= MAX_CAPTURE_BYTES);
     }
 
-    fn deinit(self: *Relay, io: Io) void {
+    pub fn deinit(self: *Relay, io: Io) void {
         self.from.close(io);
         self.captured.deinit(self.gpa);
     }
 
-    fn wait(self: *Relay, io: Io, child: *std.process.Child) !std.process.Child.Term {
+    pub fn wait(self: *Relay, io: Io, child: *std.process.Child) !std.process.Child.Term {
         var copying = io.concurrent(copy, .{ self, io }) catch {
             // Without a second thread, a program left running holds this up too.
             self.copy(io);

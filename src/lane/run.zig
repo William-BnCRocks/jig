@@ -13,6 +13,7 @@ const shim = @import("shim.zig");
 const signals = @import("../wrap/signals.zig");
 const stage = @import("stage.zig");
 const Receipt = receipt_ns.Receipt;
+const Relay = @import("../wrap/run.zig").Relay;
 
 /// The lane could not be made, or a hook failed. Never the word of the command.
 pub const EXIT_LANE: u8 = 125;
@@ -372,22 +373,30 @@ const Lane = struct {
         // A bare name is looked up in the `PATH` of this process, which has no shims.
         if (try shim.find(owner.arena, &self.layout, self.profile.shims, argv[0])) |copy| own[0] = copy;
         const begin = Io.Clock.awake.now(io);
+        // Input and output belong to the command alone. On Windows, stderr cannot
+        // be handed on when it is a pipe, so the output of a hook is copied.
+        const is_copied = is_hook and builtin.os.tag == .windows;
         var child = std.process.spawn(io, .{
             .argv = own,
             .cwd = .{ .path = self.receipt.workspace },
             .environ_map = &self.environ,
-            // Input and output belong to the command alone. On Windows, stderr
-            // cannot be handed on when it is a pipe.
             .stdin = if (is_hook) .ignore else .inherit,
-            .stdout = if (is_hook and builtin.os.tag != .windows) .{ .file = .stderr() } else .inherit,
+            .stdout = if (is_copied) .pipe else if (is_hook) .{ .file = .stderr() } else .inherit,
         }) catch |err| {
             try owner.log.print("jig lane: cannot start {s}: {t}\n", .{ result.program, err });
             return .{ result, .{ .code = if (err == error.FileNotFound) shim.EXIT_NOT_FOUND else shim.EXIT_DENIED } };
         };
         signals.follow(&child);
         const term = term: {
-            defer signals.unfollow();
-            break :term try child.wait(io);
+            if (!is_copied) {
+                defer signals.unfollow();
+                break :term try child.wait(io);
+            }
+            var relay: Relay = .{ .gpa = owner.gpa, .from = child.stdout.?, .to = .stderr() };
+            // Otherwise `wait` closes the pipe before it is empty.
+            child.stdout = null;
+            defer relay.deinit(io);
+            break :term try relay.wait(io, &child);
         };
         result.duration_ms = since(io, begin);
         switch (term) {

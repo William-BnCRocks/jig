@@ -260,17 +260,17 @@ test "shims stand in for programs, and are counted" {
     try expectExit(126, direct);
     try expectHits(fixture, "direct", &.{ 1, 1, 1, 0 });
 
-    // The real compiler answers, both times.
+    // The real compiler answers, and what it says in the hook is not mixed in.
     const plain = try fixture.runIn(fixture.app, &.{ paths.zig, "version" });
     const wrapped = try fixture.run("zig", &options, &.{ "start", "zig", "version" });
     try expectExit(0, wrapped);
-    try testing.expectEqualStrings(plain.stdout, wrapped.stdout[wrapped.stdout.len - plain.stdout.len ..]);
+    try testing.expectEqualStrings(plain.stdout, wrapped.stdout);
     try expectHits(fixture, "zig", &.{ 2, 0, 1, 0 });
 
     // The program behind a shim is found although its own name is one as well.
     const replaced = try fixture.lane(&.{ "run", "--name", "say", "--profile", "work", "--", "say", "a b", "$HOME" });
     try expectExit(0, replaced);
-    try testing.expect(std.mem.endsWith(u8, replaced.stdout, "first|a b|$HOME|"));
+    try testing.expectEqualStrings("first|a b|$HOME|", replaced.stdout);
     try expectHits(fixture, "say", &.{ 1, 0, 2, 0 });
 }
 
