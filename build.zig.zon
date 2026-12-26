@@ -7,8 +7,6 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
-        "non_zig_allow.zon",
-        "placement.allow.zon",
         "src",
         "tools",
         "examples",

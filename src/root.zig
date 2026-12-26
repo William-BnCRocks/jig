@@ -28,9 +28,6 @@ pub const placement = @import("placement/root.zig");
 /// Holds a repo to Zig, except for files that it lists with a reason.
 pub const non_zig = @import("non_zig/root.zig");
 
-/// Tests pages in a headless Chromium, over the Chrome DevTools Protocol.
-pub const cdp = @import("cdp/root.zig");
-
 /// Runs the real `zig`, and says next to its errors what to write instead.
 pub const wrap = @import("wrap/root.zig");
 
@@ -49,5 +46,4 @@ test {
     _ = sandbox;
     _ = wrap;
     _ = non_zig;
-    _ = cdp;
 }

@@ -94,9 +94,6 @@ pub fn build(b: *std.Build) void {
     // CLI entry points and OS-boundary wrappers legitimately perform direct I/O.
     run_static_check.addArgs(&.{
         "--exempt", "src/static_check_cli.zig",
-        "--exempt", "src/cdp/browser.zig",
-        "--exempt", "src/cdp/static_server.zig",
-        "--exempt", "src/cdp/websocket.zig",
         "--exempt", "src/non_zig/cli.zig",
         "--exempt", "src/non_zig/repo.zig",
         "--exempt", "src/placement/cli.zig",
@@ -192,21 +189,6 @@ pub fn build(b: *std.Build) void {
     const non_zig_cli_tests = b.addTest(.{ .root_module = non_zig.root_module });
     const run_non_zig_cli_tests = b.addRunArtifact(non_zig_cli_tests);
 
-    // These need a Chromium, so `test` leaves them out.
-    const browser_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cdp/smoke_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "jig", .module = mod }},
-        }),
-    });
-    const run_browser_tests = b.addRunArtifact(browser_tests);
-    run_browser_tests.setCwd(b.path("."));
-    run_browser_tests.has_side_effects = true;
-    const browser_test_step = b.step("test-browser", "Run the tests of the browser harness with a real Chromium (CHROME names it)");
-    browser_test_step.dependOn(&run_browser_tests.step);
-
     const jig_cli_tests = b.addTest(.{ .root_module = jig.root_module });
     const run_jig_cli_tests = b.addRunArtifact(jig_cli_tests);
 
@@ -295,7 +277,6 @@ pub fn build(b: *std.Build) void {
 
     // Compile the library in a plain `zig build` too, without running tests.
     if (has_posix) b.getInstallStep().dependOn(&mod_tests.step);
-    b.getInstallStep().dependOn(&browser_tests.step);
 
     _ = fast_check.addCheckStep(b, .{
         .roots = &.{.{ .name = "jig-check", .root_module = mod }},

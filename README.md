@@ -14,8 +14,6 @@ on Zig projects. Needs Zig 0.17.1 or newer and nothing else.
 | `jig wrap` | runs `zig`, and says next to its errors what to write instead |
 | `non-zig` | fails for files of other languages that the repo does not list with a reason |
 
-The library also has `jig.cdp`, which tests pages in a headless Chromium.
-
 A tool never reports a pass that it cannot vouch for. When in doubt it runs the
 tests, or exits with an error.
 
@@ -44,7 +42,6 @@ All tools need Zig `0.17.1` or newer.
 | `zloop` | yes | without resident checks | no |
 | `zbox build` | needs `bwrap` | no, exits `125` | no |
 | `zbox audit-deps`, `zbox check-policy` | yes | yes | no |
-| `jig.cdp` | yes | compiles, not tested | compiles, not tested |
 
 `zloop` uses POSIX sockets, and `ztest` uses POSIX process control. On Windows,
 `zig build` leaves out `ztest`, `zloop` and `zbox`. The full test suite runs on
@@ -362,62 +359,6 @@ _ = jig.addNonZigCheck(b, b.dependency("jig", .{}), .{ .excluded = &.{"vendor"} 
 As a library it is `jig.non_zig.check.check` for lists of paths, and
 `jig.non_zig.repo.checkRepo` for a directory.
 
-## cdp
-
-Browser tests in Zig, over the Chrome DevTools Protocol. They need a Chromium or
-Chrome: the one that `CHROME` names, or else one in `PATH` or in the usual places.
-
-```zig
-const cdp = @import("jig").cdp;
-
-test "the page counts clicks" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var environ = try std.testing.environ.createMap(gpa);
-    defer environ.deinit();
-
-    const server = try cdp.serveDir(gpa, io, "zig-out/www", &cdp.static_server.cross_origin_isolation);
-    defer server.deinit();
-    var browser = try cdp.Browser.launch(gpa, io, &environ, .{});
-    defer browser.deinit();
-    var page = try browser.openPage();
-    defer page.deinit();
-
-    const url = try server.url(gpa, "/");
-    defer gpa.free(url);
-    try page.navigate(url);
-    try page.waitForFunction("window.ready", 5_000);
-    try page.clickSelector("#add");
-    const count = try page.evalJson("window.count");
-    defer gpa.free(count);
-    try std.testing.expectEqualStrings("1", count);
-    try std.testing.expectEqual(0, (try page.errors()).len);
-}
-```
-
-| `Page` | Does |
-|---|---|
-| `navigate(url)`, `navigateUntil(url, ready)` | goes to a page and waits until it is loaded, or only parsed |
-| `evalJson(expr)`, `eval(T, expr)` | the value of an expression, after its promise; `problem()` has the exception after `error.ScriptFailed` |
-| `waitForFunction(expr, timeout_ms)` | waits until an expression or a function gives something true |
-| `setViewport(width, height, dpr)` | sets the size in CSS pixels, and the device pixels for each |
-| `clickSelector(selector)`, `clickPoint(x, y)` | clicks as a mouse does; fails for an element that is hidden or covered |
-| `dispatchKey(key, code)` | presses and releases a key |
-| `errors()`, `clearErrors()` | console errors, uncaught exceptions, and files that failed to load |
-| `screenshotPng()` | the bytes of a PNG file |
-| `call(arena, method, params)` | any other command of the protocol |
-
-Every tab has cookies and storage of its own. Dialogs are accepted, because the page
-would stand still until someone answers. `Browser.deinit` kills Chromium, waits
-until its helpers are gone and removes its profile, which is below
-`.zig-cache/cdp`. Pass `.has_no_sandbox = true` as root or in a container without
-user namespaces, and only for pages that you trust.
-
-`static_server.Server.start` takes more options than `serveDir`: files from memory,
-and `.has_no_directory_index = true`, which answers 404 for `/` and `/docs/` as
-plain file hosts do. `requests`, `requestCount` and `clearRequests` tell what the
-browser asked for. A missing `favicon.ico` is a 204.
-
 ## Developing jig
 
 - `zig build audit` - run the tests, the static checks, the proofs and the
@@ -426,7 +367,6 @@ browser asked for. A missing `favicon.ico` is a 204.
 - `zig build test-portable` - only the unit tests that do not need Linux
 - `zig build test-consumer` - build the example project that depends on jig
 - `zig build test-wrap` - only the tests of `jig wrap` around the real compiler
-- `zig build test-browser` - the tests of `cdp` with a real Chromium, which `test` leaves out
 - `zig build check-non-zig` - hold jig to Zig
 - `zig build prove-hints` - prove every built-in hint with the real compiler
 - `zig build check-static` - hold jig to its own static checks
