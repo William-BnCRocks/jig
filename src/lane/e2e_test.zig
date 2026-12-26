@@ -665,8 +665,10 @@ test "a staged file that was changed is only removed by force, whatever its time
     for (std.enums.values(Change)) |change| {
         const name = @tagName(change);
         try expectExit(0, try fixture.run(name, &.{ "--stage", "src/a.zig" }, &.{"files"}));
-        var src = try Io.Dir.cwd().openDir(io, try path.join(fixture.arena, &.{ fixture.lanes, name, "work", "src" }), .{});
-        defer src.close(io);
+        const dir = try path.join(fixture.arena, &.{ fixture.lanes, name, "work", "src" });
+        var src = try Io.Dir.cwd().openDir(io, dir, .{});
+        var is_open = true;
+        defer if (is_open) src.close(io);
         const before = (try src.statFile(io, "a.zig", .{})).mtime;
         const changed = switch (change) {
             .edit, .none => "a.zig",
@@ -679,7 +681,15 @@ test "a staged file that was changed is only removed by force, whatever its time
             .copy => try src.writeFile(io, .{ .sub_path = changed, .data = "const a = 1;\n" }),
             .none => {},
         }
-        try src.setTimestamps(io, changed, .{ .modify_timestamp = .{ .new = before } });
+        {
+            // Through the file, because std cannot do it by a path on Windows.
+            const file = try src.openFile(io, changed, .{ .mode = .read_write });
+            defer file.close(io);
+            try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = before } });
+        }
+        // Windows removes no directory that is open.
+        src.close(io);
+        is_open = false;
         const removed = try fixture.lane(&.{ "remove", name });
         if (change == .none) {
             try expectExit(0, removed);
@@ -687,7 +697,7 @@ test "a staged file that was changed is only removed by force, whatever its time
         }
         try expectExit(125, removed);
         try expectIn(removed.stderr, "files that were not staged, or were changed since");
-        try src.access(io, changed, .{});
+        try testing.expect(try jig.lane.place.exists(io, try path.join(fixture.arena, &.{ dir, changed })));
     }
 
     // Without the key, nothing says that they are copies.

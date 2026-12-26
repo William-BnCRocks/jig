@@ -291,6 +291,13 @@ test "a key says which file is which" {
     try testing.expectEqualStrings("file-01.md = n.md\npair-01: A = new.zig, B = old.zig\n", out.written());
 }
 
+/// Through the file, because std cannot do it by a path on Windows.
+fn hideFileTime(io: Io, dir: Io.Dir, name: []const u8) !void {
+    const file = try dir.openFile(io, name, .{ .mode = .read_write });
+    defer file.close(io);
+    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = neutral_time } });
+}
+
 test "a copy has the contents and nothing else, and a changed one is noticed whatever its time" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -326,14 +333,14 @@ test "a copy has the contents and nothing else, and a changed one is noticed wha
     // One byte of the last buffer.
     contents[contents.len - 1] ^= 1;
     try work.writeFile(io, .{ .sub_path = item.staged, .data = contents });
-    try work.setTimestamps(io, item.staged, .{ .modify_timestamp = .{ .new = neutral_time } });
+    try hideFileTime(io, work, item.staged);
     try testing.expect(try hasOwnFiles(arena, io, work, &items));
     contents[contents.len - 1] ^= 1;
     try work.writeFile(io, .{ .sub_path = item.staged, .data = contents });
     try testing.expect(!try hasOwnFiles(arena, io, work, &items));
     // The same contents under another name are somebody's work too.
     try work.rename(item.staged, work, "pair-01/better.zig", io);
-    try work.setTimestamps(io, "pair-01/better.zig", .{ .modify_timestamp = .{ .new = neutral_time } });
+    try hideFileTime(io, work, "pair-01/better.zig");
     try testing.expect(try hasOwnFiles(arena, io, work, &items));
 }
 
