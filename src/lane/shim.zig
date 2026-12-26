@@ -132,16 +132,26 @@ pub fn dispatch(gpa: Allocator, arena: Allocator, io: Io, environ: *Environ.Map,
     }
 }
 
-/// Looks for `program` everywhere in `PATH` but in `skipped`.
-fn search(arena: Allocator, io: Io, search_path: []const u8, skipped: []const u8, program: []const u8) !?[]const u8 {
+/// Looks for `program` everywhere in `PATH` but in `own`, and in the shims of
+/// other lanes only after `own`. In a lane inside of a lane, each shim so hands
+/// on to the next one, and never back.
+fn search(arena: Allocator, io: Io, search_path: []const u8, own: []const u8, program: []const u8) !?[]const u8 {
     const extensions: []const []const u8 = if (builtin.os.tag == .windows) &.{ "", ".exe", ".com", ".bat", ".cmd" } else &.{""};
     const cwd = Io.Dir.cwd();
-    const real_skipped = cwd.realPathFileAlloc(io, skipped, arena) catch skipped;
+    const real_own = cwd.realPathFileAlloc(io, own, arena) catch own;
+    var dirs: std.ArrayList([]const u8) = .empty;
+    // How many come before the end of `own`.
+    var passed: usize = 0;
     var entries = std.mem.tokenizeScalar(u8, search_path, path.delimiter);
     for (0..MAX_PATH_ENTRIES) |_| {
-        const entry = entries.next() orelse return null;
+        const entry = entries.next() orelse break;
         const real = cwd.realPathFileAlloc(io, entry, arena) catch continue;
-        if (place.isInside(real_skipped, real)) continue;
+        if (place.isInside(real_own, real)) {
+            passed = dirs.items.len;
+        } else try dirs.append(arena, entry);
+    }
+    for (dirs.items, 0..) |entry, index| {
+        if (index < passed and try place.exists(io, try path.join(arena, &.{ entry, table_name }))) continue;
         for (extensions) |extension| {
             // Windows does not start a file without one.
             if (builtin.os.tag == .windows and extension.len == 0 and path.extension(program).len == 0) continue;
@@ -229,8 +239,9 @@ test "the search passes over the shims" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     const file = try fileName(arena, "tool");
-    for ([_][]const u8{ "bin", "real" }) |dir| {
+    for ([_][]const u8{ "bin", "outer", "real" }) |dir| {
         try tmp.dir.createDirPath(testing.io, dir);
+        if (!std.mem.eql(u8, dir, "real")) try tmp.dir.writeFile(testing.io, .{ .sub_path = try path.join(arena, &.{ dir, table_name }), .data = "" });
         try tmp.dir.writeFile(testing.io, .{
             .sub_path = try path.join(arena, &.{ dir, file }),
             .data = "",
@@ -242,4 +253,15 @@ test "the search passes over the shims" {
     const both = try std.mem.join(arena, &.{path.delimiter}, &.{ bin, real });
     try testing.expectEqualStrings(try path.join(arena, &.{ real, file }), (try search(arena, testing.io, both, bin, "tool")).?);
     try testing.expectEqual(null, try search(arena, testing.io, bin, bin, "tool"));
+
+    // From one lane to the one around it, and from there to the real program,
+    // wherever that is.
+    const outer = try path.join(arena, &.{ root, "outer" });
+    for ([_][3][]const u8{ .{ bin, outer, real }, .{ real, bin, outer } }, [_][]const u8{ outer, real }) |dirs, next| {
+        const nested = try std.mem.join(arena, &.{path.delimiter}, &dirs);
+        try testing.expectEqualStrings(try path.join(arena, &.{ next, file }), (try search(arena, testing.io, nested, bin, "tool")).?);
+        try testing.expectEqualStrings(try path.join(arena, &.{ real, file }), (try search(arena, testing.io, nested, outer, "tool")).?);
+    }
+    const shims = try std.mem.join(arena, &.{path.delimiter}, &.{ bin, outer });
+    try testing.expectEqual(null, try search(arena, testing.io, shims, outer, "tool"));
 }

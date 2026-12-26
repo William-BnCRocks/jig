@@ -708,6 +708,25 @@ test "a lane can be called help" {
     try testing.expectEqualStrings("", try fixture.git(fixture.app, &.{ "branch", "--list", "lane/*" }));
 }
 
+test "shims of a lane in a lane hand on to the real program" {
+    const fixture: *Fixture = try .init();
+    defer fixture.deinit();
+    const probe = path.stem(fixture.probe);
+    try fixture.profiles(try fixture.arena.print(
+        \\.{{ .name = "work", .shims = .{{.{{ .name = "{s}", .action = .{{ .exec = .{{ .argv = .{{ "{s}", "args" }} }} }} }}}} }}
+    , .{ probe, probe }));
+    // The inner lane is started from the worktree of the outer one.
+    try fixture.commit(fixture.app, "profiles");
+    const result = try fixture.lane(&.{
+        "run",       "--name", "outer", "--profile", "work",  "--",
+        fixture.jig, "lane",   "run",   "--name",    "inner", "--profile",
+        "work",      "--",     probe,   "x",
+    });
+    try expectExit(0, result);
+    try testing.expectEqualStrings("args|x|", result.stdout);
+    for ([_][]const u8{ "outer", "inner" }) |name| try expectHits(fixture, name, &.{1});
+}
+
 test "only a lane is removed" {
     const fixture: *Fixture = try .init();
     defer fixture.deinit();
