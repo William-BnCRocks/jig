@@ -15,8 +15,6 @@ const scan = placement.scan;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-/// Most files, and most directories, below one root.
-const MAX_ENTRIES: usize = 256 * 1024;
 /// Most findings printed for one rule in one file.
 const MAX_LISTED: usize = 5;
 const MAX_TEXT_BYTES = repo_ns.MAX_TEXT_BYTES;
@@ -188,87 +186,11 @@ fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, config: *const contract.C
     };
     defer dir.close(io);
 
-    var scanner: scan.Scanner = .{
-        .gpa = gpa,
-        .arena = arena,
-        .rules = config.rules,
-        .repo = try repo_ns.packageName(io, arena, dir),
-    };
-    var scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch.deinit();
-    for (try collectFiles(gpa, io, arena, config.rules, dir)) |file| {
-        defer _ = scratch.reset(.retain_capacity);
-        const text: [:0]const u8 = if (!scan.needsText(file)) "" else dir.readFileAllocOptions(io, file, scratch.allocator(), .limited(scan.MAX_SOURCE_BYTES + 1), .of(u8), 0) catch |err| switch (err) {
-            error.StreamTooLong => {
-                try scanner.skipped(file, 1, 1, "file is larger than MAX_SOURCE_BYTES");
-                continue;
-            },
-            else => {
-                std.debug.print("placement: cannot read {s}\n", .{file});
-                return err;
-            },
-        };
-        try scanner.file(file, text);
-    }
-
-    const findings = try repo_ns.dropIgnored(gpa, io, arena, dir, scanner.findings.items, .none);
     var log = Io.File.stderr().writerStreaming(io, &.{});
-    const problems = try scan.judge(arena, config.rules, findings, try repo_ns.readAllowances(gpa, io, arena, dir, &log.interface));
-    for (problems) |problem| try writeProblem(out, config, problem);
-    try out.print("placement: {d} files, {d} problems\n", .{ scanner.files, problems.len });
-    return if (problems.len > 0) 1 else 0;
-}
-
-/// All files that can matter, as paths from `root` in a fixed order. Links are
-/// not followed. A copied package is reported once, by its manifest, so its other
-/// files are left out.
-fn collectFiles(gpa: Allocator, io: Io, arena: Allocator, rules: []const contract.Rule, root: Io.Dir) ![]const []const u8 {
-    var files: std.ArrayList([]const u8) = .empty;
-    var pending: std.ArrayList([]const u8) = .empty;
-    try pending.append(arena, "");
-    var next: usize = 0;
-    while (next < pending.items.len) : (next += 1) {
-        const parent = pending.items[next];
-        var dir = try root.openDir(io, if (parent.len == 0) "." else parent, .{ .iterate = true });
-        defer dir.close(io);
-        if (try copiedManifest(gpa, io, arena, rules, dir, parent)) |manifest| {
-            try files.append(arena, manifest);
-            continue;
-        }
-        var entries = dir.iterate();
-        while (try entries.next(io)) |entry| {
-            const kind = if (entry.kind != .unknown) entry.kind else (try dir.statFile(io, entry.name, .{ .follow_symlinks = false })).kind;
-            const list = switch (kind) {
-                .directory => if (repo_ns.isSkippedDir(entry.name)) continue else &pending,
-                .file => &files,
-                else => continue,
-            };
-            if (list.items.len == MAX_ENTRIES) return error.TooManyEntries;
-            try list.append(arena, try joined(arena, parent, entry.name));
-        }
-    }
-    std.mem.sort([]const u8, files.items, {}, lessThanPath);
-    return files.items;
-}
-
-fn copiedManifest(gpa: Allocator, io: Io, arena: Allocator, rules: []const contract.Rule, dir: Io.Dir, parent: []const u8) !?[]const u8 {
-    if (parent.len == 0) return null;
-    const text = dir.readFileAllocOptions(io, scan.manifest_name, gpa, .limited(MAX_TEXT_BYTES), .of(u8), 0) catch |err| switch (err) {
-        // The scan reads it again and reports any other trouble.
-        error.FileNotFound, error.StreamTooLong, error.IsDir => return null,
-        else => return err,
-    };
-    defer gpa.free(text);
-    const path = try joined(arena, parent, scan.manifest_name);
-    return if (scan.vendoredPackage(rules, path, text) != null) path else null;
-}
-
-fn joined(arena: Allocator, parent: []const u8, name: []const u8) ![]const u8 {
-    return if (parent.len == 0) arena.dupe(u8, name) else std.mem.concat(arena, u8, &.{ parent, "/", name });
-}
-
-fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
+    const checked = try repo_ns.check(gpa, io, arena, config, dir, .none, &log.interface);
+    for (checked.problems) |problem| try writeProblem(out, config, problem);
+    try out.print("placement: {d} files, {d} problems\n", .{ checked.files, checked.problems.len });
+    return if (checked.problems.len > 0) 1 else 0;
 }
 
 fn writeProblem(out: *Io.Writer, config: *const contract.Config, problem: scan.Problem) !void {

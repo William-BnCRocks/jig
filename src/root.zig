@@ -28,6 +28,13 @@ pub const placement = @import("placement/root.zig");
 /// Holds a repo to Zig, except for files that it lists with a reason.
 pub const non_zig = @import("non_zig/root.zig");
 
+/// Edits several files at once: checked in memory, then written completely or
+/// not at all.
+pub const edit = @import("edit/root.zig");
+
+/// Lets one script search, edit and check a repo through a small typed API.
+pub const codemode = @import("codemode/root.zig");
+
 /// Runs the real `zig`, and says next to its errors what to write instead.
 pub const wrap = @import("wrap/root.zig");
 
@@ -46,4 +53,6 @@ test {
     _ = sandbox;
     _ = wrap;
     _ = non_zig;
+    _ = edit;
+    _ = codemode;
 }

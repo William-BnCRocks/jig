@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const jig = @import("jig");
 const wrap = jig.wrap;
+const codemode = jig.codemode.cli;
 
 const EXIT_USAGE: u8 = 2;
 /// Largest compiler output read while proving hints.
@@ -88,12 +89,13 @@ fn run(init: std.process.Init) !u8 {
         .is_stand_in = true,
         .environ = init.environ_map,
     });
+    if (args.len > 0 and codemode.owns(args[0])) return codemode.run(init, args, jig.version);
     const command = parse(args) catch {
-        std.debug.print("{s}", .{usage});
+        std.debug.print("{s}\n{s}", .{ usage, codemode.usage });
         return EXIT_USAGE;
     };
     switch (command) {
-        .help => try Io.File.stdout().writeStreamingAll(init.io, usage),
+        .help => try Io.File.stdout().writeStreamingAll(init.io, usage ++ "\n" ++ codemode.usage),
         .version => try Io.File.stdout().writeStreamingAll(init.io, jig.version ++ "\n"),
         .wrap => |request| switch (request.action) {
             .run => |zig_args| return wrap.run.run(init.gpa, arena, init.io, .{
